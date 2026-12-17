@@ -3,9 +3,9 @@
  * Dynamic Google Apps Script Webhook for PostgreSQL -> Google Sheets Sync.
  *
  * Automatically maintains:
- * 1. "Expenses" master tab (all transactions)
+ * 1. "Expenses" master tab (all transactions with built-in column filters)
  * 2. "Summary" live overview tab (overall, project-wise, and payment totals)
- * 3. Dynamic per-project tabs (automatically created & updated per Project Name)
+ * 3. Dynamic per-project tabs (automatically created & updated per Project Name, with column filters)
  *
  * Setup:
  * 1. Open your Google Sheet -> Extensions -> Apps Script.
@@ -29,7 +29,9 @@ var HEADERS = [
   'category',
   'description',
   'paidBy',
+  'paidByConsolidated',
   'paidFor',
+  'vendor',
   'addedBy',
   'receipt',
   'createdAt',
@@ -44,12 +46,23 @@ function getOrCreateSheet_(ss, name) {
   return sheet;
 }
 
+function applySheetFilter_(sheet, colCount) {
+  var existingFilter = sheet.getFilter();
+  if (existingFilter) {
+    existingFilter.remove();
+  }
+  var lastRow = Math.max(sheet.getLastRow(), 1);
+  sheet.getRange(1, 1, lastRow, colCount).createFilter();
+}
+
 function ensureMasterHeaders_(sheet) {
   if (sheet.getLastRow() === 0) {
     sheet.appendRow(HEADERS);
-    sheet.getRange(1, 1, 1, HEADERS.length).setFontWeight('bold').setBackground('#EEF2FF');
-    sheet.setFrozenRows(1);
+  } else if (sheet.getLastColumn() < HEADERS.length) {
+    sheet.getRange(1, 1, 1, HEADERS.length).setValues([HEADERS]);
   }
+  sheet.getRange(1, 1, 1, HEADERS.length).setFontWeight('bold').setBackground('#EEF2FF');
+  sheet.setFrozenRows(1);
 }
 
 function safeProjectTabName_(projectName) {
@@ -74,7 +87,9 @@ function toRow_(expense) {
     String(expense.category || ''),
     String(expense.description || ''),
     String(expense.paidBy || ''),
+    String(expense.paidByConsolidated || ''),
     String(expense.paidFor || ''),
+    String(expense.vendor || ''),
     String(expense.addedBy || ''),
     String(expense.receipt || ''),
     String(expense.createdAt || ''),
@@ -199,6 +214,10 @@ function syncDynamicTabs_(ss, allRows, targetProjectNames) {
 
 function writeProjectTab_(ss, tabName, rows) {
   var sheet = getOrCreateSheet_(ss, tabName);
+  var existingFilter = sheet.getFilter();
+  if (existingFilter) {
+    existingFilter.remove();
+  }
   sheet.clearContents();
   sheet.appendRow(HEADERS);
   sheet.getRange(1, 1, 1, HEADERS.length).setFontWeight('bold').setBackground('#EEF2FF');
@@ -206,6 +225,7 @@ function writeProjectTab_(ss, tabName, rows) {
   if (rows.length > 0) {
     sheet.getRange(2, 1, rows.length, HEADERS.length).setValues(rows);
   }
+  applySheetFilter_(sheet, HEADERS.length);
 }
 
 function jsonOut_(obj) {
@@ -250,6 +270,7 @@ function doPost(e) {
       }
 
       var allRows = readAllMasterRows_(master);
+      applySheetFilter_(master, HEADERS.length);
       var touched = [newProject];
       if (oldProject && oldProject !== newProject) {
         touched.push(oldProject);
@@ -275,6 +296,7 @@ function doPost(e) {
       }
 
       var remainingRows = readAllMasterRows_(master);
+      applySheetFilter_(master, HEADERS.length);
       syncDynamicTabs_(ss, remainingRows, deletedProject ? [deletedProject] : []);
 
       return jsonOut_({
@@ -285,6 +307,10 @@ function doPost(e) {
     }
 
     if (action === 'sync_all' && Array.isArray(payload.expenses)) {
+      var masterFilter = master.getFilter();
+      if (masterFilter) {
+        masterFilter.remove();
+      }
       master.clearContents();
       master.appendRow(HEADERS);
       master.getRange(1, 1, 1, HEADERS.length).setFontWeight('bold').setBackground('#EEF2FF');
@@ -294,6 +320,7 @@ function doPost(e) {
       if (newRows.length > 0) {
         master.getRange(2, 1, newRows.length, HEADERS.length).setValues(newRows);
       }
+      applySheetFilter_(master, HEADERS.length);
       syncDynamicTabs_(ss, newRows, null);
 
       return jsonOut_({ ok: true, action: 'sync_all', count: newRows.length });

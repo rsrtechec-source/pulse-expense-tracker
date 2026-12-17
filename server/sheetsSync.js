@@ -24,14 +24,14 @@ function getSheetsStatus() {
   };
 }
 
-async function postToSheets(payload) {
+async function postToSheets(payload, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const { url, secret } = getWebhookConfig();
   if (!/^https?:\/\//i.test(url)) {
     return { skipped: true, reason: 'GOOGLE_SHEETS_WEBHOOK_URL is not configured.' };
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const response = await fetch(url, {
@@ -79,7 +79,9 @@ function formatExpenseRow(expense) {
     category: expense.category,
     description: expense.description || '',
     paidBy: expense.paidBy,
+    paidByConsolidated: expense.paidByConsolidated || '',
     paidFor: expense.paidFor,
+    vendor: expense.vendor || '',
     addedBy: expense.createdByName || '',
     receipt: expense.receipt || '',
     createdAt: expense.createdAt || '',
@@ -121,10 +123,13 @@ async function syncAllExpensesToSheets(expenses) {
   if (!isSheetsEnabled()) {
     throw new Error('GOOGLE_SHEETS_WEBHOOK_URL is not configured on the backend server.');
   }
-  return postToSheets({
-    action: 'sync_all',
-    expenses: expenses.map(formatExpenseRow),
-  });
+  return postToSheets(
+    {
+      action: 'sync_all',
+      expenses: expenses.map(formatExpenseRow),
+    },
+    25000,
+  );
 }
 
 module.exports = {

@@ -563,12 +563,16 @@ test('Google Sheets webhook receives upsert, sync_all, and delete payloads when 
       paymentType: 'UPI',
       category: 'Materials/Labour',
       paidBy: 'Punit',
+      paidByConsolidated: 'Punit',
       paidFor: 'Hardware',
+      vendor: 'ABC Hardware',
     }),
   });
   const created = await createRes.json();
   assert.equal(events[0].action, 'upsert');
   assert.equal(events[0].expense.project, 'J403');
+  assert.equal(events[0].expense.paidByConsolidated, 'Punit');
+  assert.equal(events[0].expense.vendor, 'ABC Hardware');
   await fetch(`${base}/sheets/sync`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
   assert.equal(events[1].action, 'sync_all');
   await fetch(`${base}/expenses/${created.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
