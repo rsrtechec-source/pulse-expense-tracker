@@ -7,6 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { Pool } = require('pg');
+const { aggregateDashboard } = require('./dashboardStats');
 const {
   getSheetsStatus,
   syncExpenseUpsert,
@@ -14,16 +15,22 @@ const {
   syncAllExpensesToSheets,
 } = require('./sheetsSync');
 
-const PAYMENT_TYPES = ['Cash', 'UPI', 'Credit Card', 'Debit Card', 'Bank Transfer', 'Cheque', 'Other'];
+const PAYMENT_TYPES = ['UPI', 'CASH', 'Card', 'Credit Card', 'Debit Card', 'Bank Transfer', 'Cheque', 'Other'];
 const CATEGORIES = [
+  'Materials/Labour',
+  'Carpentry/Labour',
+  'Professional Fees',
+  'Office',
+  'Office Supplies',
+  'Utilities',
+  'Transport',
+  'Painting',
   'Travel',
   'Food',
   'Accommodation',
-  'Office Supplies',
   'Software',
   'Marketing',
   'Salary',
-  'Utilities',
   'Equipment',
   'Other',
 ];
@@ -74,9 +81,26 @@ function isValidReceiptReference(value) {
   }
 }
 
-function findCanonicalOption(value, options) {
-  const normalized = String(value || '').trim().toLowerCase();
-  return options.find((opt) => opt.toLowerCase() === normalized) || null;
+function normalizePaymentType(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  if (lower === 'upi') return 'UPI';
+  if (lower === 'cash') return 'CASH';
+  if (lower === 'card') return 'Card';
+  if (lower === 'credit card') return 'Credit Card';
+  if (lower === 'debit card') return 'Debit Card';
+  if (lower === 'bank transfer' || lower === 'neft' || lower === 'rtgs' || lower === 'imps') return 'Bank Transfer';
+  if (lower === 'cheque' || lower === 'check') return 'Cheque';
+  if (lower === 'other') return 'Other';
+  return raw.slice(0, 40);
+}
+
+function normalizeCategory(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return 'Other';
+  const match = CATEGORIES.find((c) => c.toLowerCase() === raw.toLowerCase());
+  return match || raw.slice(0, 80);
 }
 
 function validateExpense(body) {
@@ -84,14 +108,12 @@ function validateExpense(body) {
   const project = String(body.project || '').trim();
   const amount = Number(body.amount);
   const date = String(body.date || '').trim();
-  const paymentType = findCanonicalOption(body.paymentType, PAYMENT_TYPES);
-  const rawCategory =
-    body.category === undefined || body.category === null || String(body.category).trim() === ''
-      ? 'Other'
-      : String(body.category).trim();
-  const category = findCanonicalOption(rawCategory, CATEGORIES);
+  const paymentType = normalizePaymentType(body.paymentType);
+  const category = normalizeCategory(body.category);
   const paidBy = String(body.paidBy || '').trim();
+  const paidByConsolidated = String(body.paidByConsolidated || '').trim();
   const paidFor = String(body.paidFor || '').trim();
+  const vendor = String(body.vendor || '').trim();
   const receipt = body.receipt === undefined || body.receipt === null ? null : String(body.receipt).trim() || null;
 
   if (!project) errors.push('Project name is required.');
@@ -99,12 +121,13 @@ function validateExpense(body) {
   if (!Number.isFinite(amount) || amount <= 0) errors.push('Amount must be greater than zero.');
   else if (amount > MAX_AMOUNT) errors.push('Amount exceeds the maximum supported limit.');
   if (!isValidCalendarDate(date)) errors.push('Expense date must be a valid calendar date in YYYY-MM-DD format.');
-  if (!paymentType) errors.push(`Payment type must be one of: ${PAYMENT_TYPES.join(', ')}.`);
-  if (!category) errors.push(`Category must be one of: ${CATEGORIES.join(', ')}.`);
+  if (!paymentType) errors.push('Payment type is required.');
   if (!paidBy) errors.push('Paid By is required.');
   if (paidBy.length > 160) errors.push('Paid By must be 160 characters or fewer.');
-  if (!paidFor) errors.push('Paid For is required.');
+  if (paidByConsolidated.length > 160) errors.push('Consolidated Paid By must be 160 characters or fewer.');
+  if (!paidFor && !vendor) errors.push('Paid For is required.');
   if (paidFor.length > 160) errors.push('Paid For must be 160 characters or fewer.');
+  if (vendor.length > 180) errors.push('Vendor must be 180 characters or fewer.');
   if (!isValidReceiptReference(receipt)) {
     errors.push('Receipt must be a valid uploaded HTTP(S) URL or /api/receipts path, not a temporary device file path.');
   }
@@ -119,7 +142,9 @@ function validateExpense(body) {
       category: category || 'Other',
       description: String(body.description || '').trim(),
       paidBy,
-      paidFor,
+      paidByConsolidated,
+      paidFor: paidFor || vendor,
+      vendor,
       receipt,
     },
   };
@@ -211,11 +236,14 @@ const selectFields = `
   e.category,
   e.description,
   e.paid_by AS "paidBy",
+  e.paid_by_consolidated AS "paidByConsolidated",
   e.paid_for AS "paidFor",
+  e.vendor,
   e.receipt_url AS receipt,
   e.created_by AS "createdById",
   u.name AS "createdByName",
   u.email AS "createdByEmail",
+  e.archived_at AS "archivedAt",
   e.created_at AS "createdAt",
   e.updated_at AS "updatedAt"
 `;
@@ -228,6 +256,97 @@ function sanitizeUser(row) {
     role: row.role,
     active: row.active,
     createdAt: row.createdAt || row.created_at,
+  };
+}
+
+function isSentinelAll(val, allLabel) {
+  const s = String(val || '').trim();
+  return !s || s.toLowerCase() === 'all' || s.toLowerCase() === allLabel.toLowerCase();
+}
+
+function buildExpenseFilterWhere(query = {}) {
+  const project = query.projectName !== undefined ? query.projectName : query.project;
+  const username = query.username;
+  const paidByGroup = query.paidByGroup;
+  const createdBy = query.createdBy;
+  const startDate = query.startDate !== undefined ? query.startDate : query.from;
+  const endDate = query.endDate !== undefined ? query.endDate : query.to;
+  const category = query.category;
+  const paymentType = query.paymentType;
+  const q = query.q;
+  const includeArchived = String(query.includeArchived || '').toLowerCase() === 'true';
+
+  const cleanStart = startDate ? String(startDate).trim() : '';
+  const cleanEnd = endDate ? String(endDate).trim() : '';
+
+  if (cleanStart && !isValidCalendarDate(cleanStart)) {
+    return { error: 'Invalid "startDate". Use YYYY-MM-DD format.' };
+  }
+  if (cleanEnd && !isValidCalendarDate(cleanEnd)) {
+    return { error: 'Invalid "endDate". Use YYYY-MM-DD format.' };
+  }
+  if (cleanStart && cleanEnd && cleanStart > cleanEnd) {
+    return { error: 'Start date must not be later than end date.' };
+  }
+
+  const values = [];
+  const conditions = [];
+  const add = (value, sql) => {
+    values.push(value);
+    conditions.push(sql.replace('?', `$${values.length}`));
+  };
+
+  if (!includeArchived) {
+    conditions.push('e.archived_at IS NULL');
+  }
+  if (!isSentinelAll(project, 'All Projects')) {
+    add(String(project).trim(), 'e.project_name = ?');
+  }
+  if (!isSentinelAll(username, 'All Users')) {
+    add(String(username).trim(), 'e.paid_by = ?');
+  }
+  if (!isSentinelAll(paidByGroup, 'All Users')) {
+    add(String(paidByGroup).trim(), 'e.paid_by_consolidated = ?');
+  }
+  if (!isSentinelAll(createdBy, 'All Users')) {
+    const uid = parsePositiveId(createdBy);
+    if (!uid) return { error: 'Invalid createdBy user ID.' };
+    add(uid, 'e.created_by = ?');
+  }
+  if (!isSentinelAll(category, 'All Categories')) {
+    add(String(category).trim(), 'e.category = ?');
+  }
+  if (!isSentinelAll(paymentType, 'All Payment Types')) {
+    add(String(paymentType).trim(), 'e.payment_type = ?');
+  }
+  if (cleanStart) {
+    add(cleanStart, 'e.expense_date >= ?::date');
+  }
+  if (cleanEnd) {
+    add(cleanEnd, 'e.expense_date <= ?::date');
+  }
+  if (q && String(q).trim()) {
+    values.push(`%${String(q).trim()}%`);
+    const p = `$${values.length}`;
+    conditions.push(
+      `(e.project_name ILIKE ${p} OR e.description ILIKE ${p} OR e.paid_by ILIKE ${p} OR e.paid_by_consolidated ILIKE ${p} OR e.paid_for ILIKE ${p} OR e.vendor ILIKE ${p} OR e.category ILIKE ${p} OR e.payment_type ILIKE ${p} OR COALESCE(u.name, '') ILIKE ${p})`,
+    );
+  }
+
+  const sortMap = {
+    newest: 'e.expense_date DESC, e.id DESC',
+    oldest: 'e.expense_date ASC, e.id ASC',
+    highest: 'e.amount DESC, e.expense_date DESC, e.id DESC',
+    lowest: 'e.amount ASC, e.expense_date DESC, e.id DESC',
+  };
+  const orderBy = sortMap[String(query.sort || 'newest').toLowerCase()] || sortMap.newest;
+
+  return {
+    whereSql: conditions.length ? `WHERE ${conditions.join(' AND ')}` : '',
+    values,
+    orderBy,
+    startDate: cleanStart,
+    endDate: cleanEnd,
   };
 }
 
@@ -284,6 +403,26 @@ function createApp(pool, options = {}) {
     return null;
   }
 
+  async function recordAuditLog(expenseId, user, action, snapshot) {
+    try {
+      await pool.query(
+        `INSERT INTO expense_audit_logs (expense_id, actor_id, actor_name, action, snapshot)
+         VALUES ($1, $2, $3, $4, $5::jsonb)`,
+        [
+          expenseId ? Number(expenseId) : null,
+          user ? user.id : null,
+          user ? user.name : 'System',
+          action,
+          JSON.stringify(snapshot || {}),
+        ],
+      );
+    } catch (err) {
+      if (process.env.NODE_ENV !== 'test') {
+        console.error('[Audit log insert skipped]', err.message);
+      }
+    }
+  }
+
   async function requireAuth(req, res, next) {
     try {
       const token = extractToken(req);
@@ -337,7 +476,7 @@ function createApp(pool, options = {}) {
   app.post('/api/sheets/sync', requireAuth, requireAdmin, async (_req, res, next) => {
     try {
       const result = await pool.query(
-        `SELECT ${selectFields} FROM expenses e LEFT JOIN users u ON u.id = e.created_by ORDER BY e.expense_date DESC, e.id DESC`,
+        `SELECT ${selectFields} FROM expenses e LEFT JOIN users u ON u.id = e.created_by WHERE e.archived_at IS NULL ORDER BY e.expense_date DESC, e.id DESC`,
       );
       await syncAllExpensesToSheets(result.rows);
       res.json({ synced: true, count: result.rows.length });
@@ -479,53 +618,86 @@ function createApp(pool, options = {}) {
     }
   });
 
+  async function handleDashboardRequest(req, res, next) {
+    try {
+      const filter = buildExpenseFilterWhere(req.query);
+      if (filter.error) {
+        return res.status(400).json({ error: filter.error });
+      }
+
+      const [filteredRes, optionsRes] = await Promise.all([
+        pool.query(
+          `SELECT ${selectFields} FROM expenses e LEFT JOIN users u ON u.id = e.created_by ${filter.whereSql} ORDER BY ${filter.orderBy}`,
+          filter.values,
+        ),
+        pool.query(
+          `SELECT DISTINCT
+             e.project_name AS project,
+             e.paid_by AS "paidBy",
+             e.paid_by_consolidated AS "paidByConsolidated",
+             e.category,
+             e.payment_type AS "paymentType",
+             e.created_by AS "createdById",
+             u.name AS "createdByName"
+           FROM expenses e
+           LEFT JOIN users u ON u.id = e.created_by
+           WHERE e.archived_at IS NULL`,
+        ),
+      ]);
+
+      const projectSet = new Set();
+      const paidBySet = new Set();
+      const consolidatedSet = new Set();
+      const categorySet = new Set();
+      const paymentTypeSet = new Set();
+      const createdByMap = new Map();
+
+      for (const opt of optionsRes.rows) {
+        if (opt.project) projectSet.add(opt.project);
+        if (opt.paidBy) paidBySet.add(opt.paidBy);
+        if (opt.paidByConsolidated) consolidatedSet.add(opt.paidByConsolidated);
+        if (opt.category) categorySet.add(opt.category);
+        if (opt.paymentType) paymentTypeSet.add(opt.paymentType);
+        if (opt.createdById && opt.createdByName) {
+          createdByMap.set(String(opt.createdById), {
+            id: opt.createdById,
+            name: opt.createdByName,
+          });
+        }
+      }
+
+      const filterOptions = {
+        projects: Array.from(projectSet).sort((a, b) => a.localeCompare(b)),
+        paidByUsers: Array.from(paidBySet).sort((a, b) => a.localeCompare(b)),
+        consolidatedUsers: Array.from(consolidatedSet).sort((a, b) => a.localeCompare(b)),
+        createdByUsers: Array.from(createdByMap.values()).sort((a, b) => a.name.localeCompare(b.name)),
+        categories: Array.from(categorySet).sort((a, b) => a.localeCompare(b)),
+        paymentTypes: Array.from(paymentTypeSet).sort((a, b) => a.localeCompare(b)),
+      };
+
+      const payload = aggregateDashboard(filteredRes.rows, filterOptions, {
+        trendGranularity: req.query.trendGranularity,
+        startDate: filter.startDate,
+        endDate: filter.endDate,
+      });
+
+      res.json(payload);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  app.get('/api/expenses/dashboard', requireAuth, handleDashboardRequest);
+  app.get('/api/dashboard', requireAuth, handleDashboardRequest);
+
   app.get('/api/expenses', requireAuth, async (req, res, next) => {
     try {
-      const { project, paymentType, category, from, to, q, sort, createdBy } = req.query;
-      if (from && !isValidCalendarDate(String(from))) {
-        return res.status(400).json({ error: 'Invalid "from" date. Use YYYY-MM-DD format.' });
+      const filter = buildExpenseFilterWhere(req.query);
+      if (filter.error) {
+        return res.status(400).json({ error: filter.error });
       }
-      if (to && !isValidCalendarDate(String(to))) {
-        return res.status(400).json({ error: 'Invalid "to" date. Use YYYY-MM-DD format.' });
-      }
-
-      const values = [];
-      const conditions = [];
-      const add = (value, sql) => {
-        values.push(value);
-        conditions.push(sql.replace('?', `$${values.length}`));
-      };
-
-      if (project) add(String(project).trim(), 'e.project_name = ?');
-      if (paymentType) add(String(paymentType).trim(), 'e.payment_type = ?');
-      if (category) add(String(category).trim(), 'e.category = ?');
-      if (from) add(String(from).trim(), 'e.expense_date >= ?::date');
-      if (to) add(String(to).trim(), 'e.expense_date <= ?::date');
-      if (createdBy) {
-        const uid = parsePositiveId(createdBy);
-        if (!uid) return res.status(400).json({ error: 'Invalid createdBy user ID.' });
-        add(uid, 'e.created_by = ?');
-      }
-      if (q && String(q).trim()) {
-        values.push(`%${String(q).trim()}%`);
-        const p = `$${values.length}`;
-        conditions.push(
-          `(e.project_name ILIKE ${p} OR e.description ILIKE ${p} OR e.paid_by ILIKE ${p} OR e.paid_for ILIKE ${p} OR e.category ILIKE ${p} OR e.payment_type ILIKE ${p} OR COALESCE(u.name, '') ILIKE ${p})`,
-        );
-      }
-
-      const sortMap = {
-        newest: 'e.expense_date DESC, e.id DESC',
-        oldest: 'e.expense_date ASC, e.id ASC',
-        highest: 'e.amount DESC, e.expense_date DESC, e.id DESC',
-        lowest: 'e.amount ASC, e.expense_date DESC, e.id DESC',
-      };
-      const orderBy = sortMap[String(sort || 'newest').toLowerCase()] || sortMap.newest;
-
-      const sql = `SELECT ${selectFields} FROM expenses e LEFT JOIN users u ON u.id = e.created_by ${
-        conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
-      } ORDER BY ${orderBy}`;
-      const result = await pool.query(sql, values);
+      const sql = `SELECT ${selectFields} FROM expenses e LEFT JOIN users u ON u.id = e.created_by ${filter.whereSql} ORDER BY ${filter.orderBy}`;
+      const result = await pool.query(sql, filter.values);
       res.json(result.rows);
     } catch (error) {
       next(error);
@@ -547,43 +719,21 @@ function createApp(pool, options = {}) {
     }
   });
 
-  app.get('/api/dashboard', requireAuth, async (_req, res, next) => {
+  app.get('/api/audit', requireAuth, async (req, res, next) => {
     try {
-      const [summary, month, week, projects, payments, categories, recent] = await Promise.all([
-        pool.query(
-          'SELECT COALESCE(SUM(amount), 0)::float8 AS total, COALESCE(AVG(amount), 0)::float8 AS "averageAmount", COUNT(*)::int AS count, COUNT(DISTINCT project_name)::int AS "projectCount" FROM expenses',
-        ),
-        pool.query(
-          "SELECT COALESCE(SUM(amount), 0)::float8 AS total FROM expenses WHERE date_trunc('month', expense_date) = date_trunc('month', CURRENT_DATE)",
-        ),
-        pool.query(
-          "SELECT COALESCE(SUM(amount), 0)::float8 AS total FROM expenses WHERE expense_date >= date_trunc('week', CURRENT_DATE)::date",
-        ),
-        pool.query(
-          'SELECT project_name AS project, SUM(amount)::float8 AS total, COUNT(*)::int AS count FROM expenses GROUP BY project_name ORDER BY total DESC',
-        ),
-        pool.query(
-          'SELECT payment_type AS type, SUM(amount)::float8 AS total, COUNT(*)::int AS count FROM expenses GROUP BY payment_type ORDER BY total DESC',
-        ),
-        pool.query(
-          'SELECT category, SUM(amount)::float8 AS total, COUNT(*)::int AS count FROM expenses GROUP BY category ORDER BY total DESC',
-        ),
-        pool.query(
-          `SELECT ${selectFields} FROM expenses e LEFT JOIN users u ON u.id = e.created_by ORDER BY e.expense_date DESC, e.id DESC LIMIT 5`,
-        ),
-      ]);
-      res.json({
-        total: summary.rows[0].total,
-        averageAmount: summary.rows[0].averageAmount,
-        count: summary.rows[0].count,
-        projectCount: summary.rows[0].projectCount,
-        thisMonth: month.rows[0].total,
-        thisWeek: week.rows[0].total,
-        byProject: projects.rows,
-        byPaymentType: payments.rows,
-        byCategory: categories.rows,
-        recent: recent.rows,
-      });
+      const expenseId = req.query.expenseId ? parsePositiveId(req.query.expenseId) : null;
+      if (req.query.expenseId && !expenseId) {
+        return res.status(400).json({ error: 'Invalid expenseId filter.' });
+      }
+      const result = expenseId
+        ? await pool.query(
+            'SELECT id, expense_id AS "expenseId", actor_id AS "actorId", actor_name AS "actorName", action, snapshot, created_at AS "createdAt" FROM expense_audit_logs WHERE expense_id = $1 ORDER BY created_at DESC, id DESC LIMIT 100',
+            [expenseId],
+          )
+        : await pool.query(
+            'SELECT id, expense_id AS "expenseId", actor_id AS "actorId", actor_name AS "actorName", action, snapshot, created_at AS "createdAt" FROM expense_audit_logs ORDER BY created_at DESC, id DESC LIMIT 100',
+          );
+      res.json(result.rows);
     } catch (error) {
       next(error);
     }
@@ -661,19 +811,24 @@ function createApp(pool, options = {}) {
         normalized.category,
         normalized.description,
         normalized.paidBy,
+        normalized.paidByConsolidated,
         normalized.paidFor,
+        normalized.vendor,
         normalized.receipt,
         req.user.id,
       ];
       const inserted = await pool.query(
-        `INSERT INTO expenses (project_name, amount, expense_date, payment_type, category, description, paid_by, paid_for, receipt_url, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+        `INSERT INTO expenses (
+          project_name, amount, expense_date, payment_type, category,
+          description, paid_by, paid_by_consolidated, paid_for, vendor, receipt_url, created_by
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
         values,
       );
       const created = await pool.query(
         `SELECT ${selectFields} FROM expenses e LEFT JOIN users u ON u.id = e.created_by WHERE e.id = $1`,
         [inserted.rows[0].id],
       );
+      await recordAuditLog(created.rows[0].id, req.user, 'CREATE', created.rows[0]);
       await syncExpenseUpsert(created.rows[0]);
       res.status(201).json(created.rows[0]);
     } catch (error) {
@@ -705,22 +860,55 @@ function createApp(pool, options = {}) {
         normalized.category,
         normalized.description,
         normalized.paidBy,
+        normalized.paidByConsolidated,
         normalized.paidFor,
+        normalized.vendor,
         normalized.receipt,
         id,
       ];
       await pool.query(
         `UPDATE expenses SET project_name=$1, amount=$2, expense_date=$3, payment_type=$4, category=$5,
-         description=$6, paid_by=$7, paid_for=$8, receipt_url=$9, updated_at=NOW()
-         WHERE id=$10`,
+         description=$6, paid_by=$7, paid_by_consolidated=$8, paid_for=$9, vendor=$10, receipt_url=$11, updated_at=NOW()
+         WHERE id=$12`,
         values,
       );
       const updated = await pool.query(
         `SELECT ${selectFields} FROM expenses e LEFT JOIN users u ON u.id = e.created_by WHERE e.id = $1`,
         [id],
       );
+      await recordAuditLog(id, req.user, 'UPDATE', updated.rows[0]);
       await syncExpenseUpsert(updated.rows[0]);
       res.json(updated.rows[0]);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/expenses/:id/archive', requireAuth, async (req, res, next) => {
+    try {
+      const id = parsePositiveId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'Invalid expense ID.' });
+
+      const existing = await pool.query(
+        `SELECT ${selectFields} FROM expenses e LEFT JOIN users u ON u.id = e.created_by WHERE e.id = $1`,
+        [id],
+      );
+      if (!existing.rowCount) return res.status(404).json({ error: 'Expense not found.' });
+
+      const row = existing.rows[0];
+      const canModify =
+        req.user.role === 'admin' || (row.createdById !== null && String(row.createdById) === String(req.user.id));
+      if (!canModify) {
+        return res.status(403).json({ error: 'Only an administrator or the creator of this expense can archive it.' });
+      }
+
+      await pool.query(
+        'UPDATE expenses SET archived_at = NOW(), archived_by = $1, updated_at = NOW() WHERE id = $2',
+        [req.user.id, id],
+      );
+      await recordAuditLog(id, req.user, 'ARCHIVE', row);
+      await syncExpenseDelete(id);
+      res.json({ archived: true, id: row.id });
     } catch (error) {
       next(error);
     }
@@ -731,15 +919,20 @@ function createApp(pool, options = {}) {
       const id = parsePositiveId(req.params.id);
       if (!id) return res.status(400).json({ error: 'Invalid expense ID.' });
 
-      const existing = await pool.query('SELECT id, created_by FROM expenses WHERE id = $1', [id]);
+      const existing = await pool.query(
+        `SELECT ${selectFields} FROM expenses e LEFT JOIN users u ON u.id = e.created_by WHERE e.id = $1`,
+        [id],
+      );
       if (!existing.rowCount) return res.status(404).json({ error: 'Expense not found.' });
 
-      const ownerId = existing.rows[0].created_by;
+      const row = existing.rows[0];
+      const ownerId = row.createdById;
       const canModify = req.user.role === 'admin' || (ownerId !== null && String(ownerId) === String(req.user.id));
       if (!canModify) {
         return res.status(403).json({ error: 'Only an administrator or the creator of this expense can delete it.' });
       }
 
+      await recordAuditLog(id, req.user, 'DELETE', row);
       const result = await pool.query('DELETE FROM expenses WHERE id=$1 RETURNING id', [id]);
       await syncExpenseDelete(result.rows[0].id);
       res.json({ deleted: true, id: result.rows[0].id });
@@ -783,6 +976,9 @@ module.exports = {
   validateExpense,
   isValidCalendarDate,
   isValidReceiptReference,
+  buildExpenseFilterWhere,
+  normalizePaymentType,
+  normalizeCategory,
   hashPassword,
   verifyPassword,
   signJwt,

@@ -4,6 +4,7 @@ import { Platform, type ImageSourcePropType } from 'react-native';
 import type * as ImagePicker from 'expo-image-picker';
 import { ALLOWED_RECEIPT_MIME_TYPES, MAX_RECEIPT_BYTES } from './constants';
 import {
+  archiveLocalExpense,
   checkLocalDbHealth,
   createLocalExpense,
   deleteLocalExpense,
@@ -15,6 +16,7 @@ import { computeDashboardData } from './utils/calculations';
 import type {
   AuthSession,
   DashboardData,
+  DashboardFilterQuery,
   Expense,
   ExpenseInput,
   HealthResponse,
@@ -361,18 +363,36 @@ export const api = {
       body: JSON.stringify(expense),
     });
   },
+  archiveExpense: async (id: string | number): Promise<{ archived: boolean }> => {
+    const { storageMode } = await hydrateClientConfig();
+    if (storageMode === 'local') return archiveLocalExpense(id);
+    return request<{ archived: boolean }>(`/expenses/${encodeURIComponent(String(id))}/archive`, {
+      method: 'POST',
+    });
+  },
   deleteExpense: async (id: string | number): Promise<{ deleted: boolean }> => {
     const { storageMode } = await hydrateClientConfig();
     if (storageMode === 'local') return deleteLocalExpense(id);
     return request<{ deleted: boolean }>(`/expenses/${encodeURIComponent(String(id))}`, { method: 'DELETE' });
   },
-  dashboard: async (): Promise<DashboardData> => {
+  dashboard: async (filters: DashboardFilterQuery = {}): Promise<DashboardData> => {
     const { storageMode } = await hydrateClientConfig();
     if (storageMode === 'local') {
       const rows = await listLocalExpenses();
-      return computeDashboardData(rows);
+      return computeDashboardData(rows, filters);
     }
-    return request<DashboardData>('/dashboard');
+    const params = new URLSearchParams();
+    if (filters.projectName && filters.projectName !== 'All Projects') params.set('projectName', filters.projectName);
+    if (filters.username && filters.username !== 'All Users') params.set('username', filters.username);
+    if (filters.paidByGroup && filters.paidByGroup !== 'All Users') params.set('paidByGroup', filters.paidByGroup);
+    if (filters.createdBy && filters.createdBy !== 'All Users') params.set('createdBy', filters.createdBy);
+    if (filters.startDate) params.set('startDate', filters.startDate);
+    if (filters.endDate) params.set('endDate', filters.endDate);
+    if (filters.q) params.set('q', filters.q);
+    if (filters.sort) params.set('sort', filters.sort);
+    if (filters.trendGranularity) params.set('trendGranularity', filters.trendGranularity);
+    const qs = params.toString();
+    return request<DashboardData>(`/expenses/dashboard${qs ? `?${qs}` : ''}`);
   },
   uploadReceipt: async (uri: string, fileName?: string, mimeType?: string): Promise<{ url: string; path?: string }> => {
     const { storageMode } = await hydrateClientConfig();

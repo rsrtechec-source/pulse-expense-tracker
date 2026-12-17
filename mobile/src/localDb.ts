@@ -2,7 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as SQLite from 'expo-sqlite';
 import { Platform } from 'react-native';
-import { CATEGORIES, PAYMENT_TYPES, isValidDateString } from './constants';
+import { isValidDateString } from './constants';
 import type { Expense, ExpenseInput } from './types';
 
 const WEB_STORAGE_KEY = 'pulse_local_expenses_v1';
@@ -19,8 +19,11 @@ type RawSqliteExpense = {
   category: string;
   description: string;
   paid_by: string;
+  paid_by_consolidated?: string | null;
   paid_for: string;
+  vendor?: string | null;
   receipt_url: string | null;
+  archived_at?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -35,8 +38,11 @@ function mapRow(row: RawSqliteExpense): Expense {
     category: row.category,
     description: row.description || '',
     paidBy: row.paid_by,
+    paidByConsolidated: row.paid_by_consolidated || '',
     paidFor: row.paid_for,
+    vendor: row.vendor || '',
     receipt: row.receipt_url || null,
+    archivedAt: row.archived_at || null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -46,14 +52,12 @@ function validateInput(input: ExpenseInput): ExpenseInput {
   const project = String(input.project || '').trim();
   const amount = Math.round(Number(input.amount) * 100) / 100;
   const date = String(input.date || '').trim();
-  const paymentType = PAYMENT_TYPES.includes(input.paymentType as typeof PAYMENT_TYPES[number])
-    ? input.paymentType
-    : 'Other';
-  const category = CATEGORIES.includes(input.category as typeof CATEGORIES[number])
-    ? input.category
-    : 'Other';
+  const paymentType = String(input.paymentType || 'Other').trim() || 'Other';
+  const category = String(input.category || 'Other').trim() || 'Other';
   const paidBy = String(input.paidBy || '').trim();
-  const paidFor = String(input.paidFor || '').trim();
+  const paidByConsolidated = String(input.paidByConsolidated || '').trim();
+  const vendor = String(input.vendor || '').trim();
+  const paidFor = String(input.paidFor || vendor || '').trim();
   const description = String(input.description || '').trim();
   const receipt = input.receipt ? String(input.receipt).trim() : null;
 
@@ -63,7 +67,19 @@ function validateInput(input: ExpenseInput): ExpenseInput {
   if (!paidBy) throw new Error('Paid By is required.');
   if (!paidFor) throw new Error('Paid For is required.');
 
-  return { project, amount, date, paymentType, category, description, paidBy, paidFor, receipt };
+  return {
+    project,
+    amount,
+    date,
+    paymentType,
+    category,
+    description,
+    paidBy,
+    paidByConsolidated,
+    paidFor,
+    vendor,
+    receipt,
+  };
 }
 
 async function getDb(): Promise<SQLite.SQLiteDatabase> {
@@ -81,8 +97,11 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
           category TEXT NOT NULL DEFAULT 'Other',
           description TEXT NOT NULL DEFAULT '',
           paid_by TEXT NOT NULL,
+          paid_by_consolidated TEXT NOT NULL DEFAULT '',
           paid_for TEXT NOT NULL,
+          vendor TEXT NOT NULL DEFAULT '',
           receipt_url TEXT,
+          archived_at TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL
         );
@@ -91,6 +110,19 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
         CREATE INDEX IF NOT EXISTS idx_expenses_payment_type ON expenses(payment_type);
         CREATE INDEX IF NOT EXISTS idx_expenses_category ON expenses(category);
       `);
+
+      const cols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(expenses)');
+      const colNames = new Set(cols.map((c) => c.name));
+      if (!colNames.has('paid_by_consolidated')) {
+        await db.execAsync("ALTER TABLE expenses ADD COLUMN paid_by_consolidated TEXT NOT NULL DEFAULT ''");
+      }
+      if (!colNames.has('vendor')) {
+        await db.execAsync("ALTER TABLE expenses ADD COLUMN vendor TEXT NOT NULL DEFAULT ''");
+      }
+      if (!colNames.has('archived_at')) {
+        await db.execAsync('ALTER TABLE expenses ADD COLUMN archived_at TEXT');
+      }
+
       return db;
     })();
   }
@@ -111,12 +143,14 @@ async function setWebRows(rows: Expense[]): Promise<void> {
 export async function listLocalExpenses(): Promise<Expense[]> {
   if (Platform.OS === 'web') {
     const rows = await getWebRows();
-    return rows.sort((a, b) => b.date.localeCompare(a.date) || Number(b.id) - Number(a.id));
+    return rows
+      .filter((r) => !r.archivedAt)
+      .sort((a, b) => b.date.localeCompare(a.date) || Number(b.id) - Number(a.id));
   }
 
   const db = await getDb();
   const rows = await db.getAllAsync<RawSqliteExpense>(
-    'SELECT * FROM expenses ORDER BY expense_date DESC, id DESC',
+    'SELECT * FROM expenses WHERE archived_at IS NULL ORDER BY expense_date DESC, id DESC',
   );
   return rows.map(mapRow);
 }
@@ -131,6 +165,7 @@ export async function createLocalExpense(input: ExpenseInput): Promise<Expense> 
     const created: Expense = {
       id: nextId,
       ...valid,
+      archivedAt: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -143,8 +178,8 @@ export async function createLocalExpense(input: ExpenseInput): Promise<Expense> 
   const result = await db.runAsync(
     `INSERT INTO expenses (
       project_name, amount, expense_date, payment_type, category,
-      description, paid_by, paid_for, receipt_url, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      description, paid_by, paid_by_consolidated, paid_for, vendor, receipt_url, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       valid.project,
       valid.amount,
@@ -153,7 +188,9 @@ export async function createLocalExpense(input: ExpenseInput): Promise<Expense> 
       valid.category,
       valid.description,
       valid.paidBy,
+      valid.paidByConsolidated || '',
       valid.paidFor,
+      valid.vendor || '',
       valid.receipt ?? null,
       now,
       now,
@@ -189,7 +226,7 @@ export async function updateLocalExpense(id: string | number, input: ExpenseInpu
   const result = await db.runAsync(
     `UPDATE expenses SET
       project_name = ?, amount = ?, expense_date = ?, payment_type = ?, category = ?,
-      description = ?, paid_by = ?, paid_for = ?, receipt_url = ?, updated_at = ?
+      description = ?, paid_by = ?, paid_by_consolidated = ?, paid_for = ?, vendor = ?, receipt_url = ?, updated_at = ?
      WHERE id = ?`,
     [
       valid.project,
@@ -199,7 +236,9 @@ export async function updateLocalExpense(id: string | number, input: ExpenseInpu
       valid.category,
       valid.description,
       valid.paidBy,
+      valid.paidByConsolidated || '',
       valid.paidFor,
+      valid.vendor || '',
       valid.receipt ?? null,
       now,
       Number(id),
@@ -212,6 +251,26 @@ export async function updateLocalExpense(id: string | number, input: ExpenseInpu
   );
   if (!updated) throw new Error('Failed to load updated expense.');
   return mapRow(updated);
+}
+
+export async function archiveLocalExpense(id: string | number): Promise<{ archived: boolean }> {
+  const now = new Date().toISOString();
+  if (Platform.OS === 'web') {
+    const rows = await getWebRows();
+    const idx = rows.findIndex((r) => String(r.id) === String(id));
+    if (idx === -1) throw new Error('Expense not found.');
+    rows[idx] = { ...rows[idx], archivedAt: now, updatedAt: now };
+    await setWebRows(rows);
+    return { archived: true };
+  }
+
+  const db = await getDb();
+  const result = await db.runAsync(
+    'UPDATE expenses SET archived_at = ?, updated_at = ? WHERE id = ?',
+    [now, now, Number(id)],
+  );
+  if (!result.changes) throw new Error('Expense not found.');
+  return { archived: true };
 }
 
 export async function deleteLocalExpense(id: string | number): Promise<{ deleted: boolean }> {

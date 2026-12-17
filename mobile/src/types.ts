@@ -1,24 +1,6 @@
-export type PaymentType =
-  | 'Cash'
-  | 'UPI'
-  | 'Credit Card'
-  | 'Debit Card'
-  | 'Bank Transfer'
-  | 'Cheque'
-  | 'Other';
-
-export type ExpenseCategory =
-  | 'Travel'
-  | 'Food'
-  | 'Accommodation'
-  | 'Office Supplies'
-  | 'Software'
-  | 'Marketing'
-  | 'Salary'
-  | 'Utilities'
-  | 'Other';
-
 export type SortOrder = 'newest' | 'oldest' | 'highest' | 'lowest';
+export type TrendGranularity = 'auto' | 'daily' | 'weekly' | 'monthly';
+export type UserFilterScope = 'paidBy' | 'consolidated' | 'createdBy';
 
 export type UserRole = 'admin' | 'employee';
 
@@ -45,24 +27,49 @@ export type Expense = {
   category: string;
   description: string;
   paidBy: string;
+  paidByConsolidated?: string;
   paidFor: string;
+  vendor?: string;
   receipt?: string | null;
   createdById?: string | number | null;
   createdByName?: string | null;
   createdByEmail?: string | null;
+  archivedAt?: string | null;
   createdAt?: string;
   updatedAt?: string;
 };
 
 export type ExpenseInput = Omit<
   Expense,
-  'id' | 'createdById' | 'createdByName' | 'createdByEmail' | 'createdAt' | 'updatedAt'
+  'id' | 'createdById' | 'createdByName' | 'createdByEmail' | 'archivedAt' | 'createdAt' | 'updatedAt'
 >;
+
+export type DashboardFilterQuery = {
+  projectName?: string;
+  username?: string;
+  paidByGroup?: string;
+  createdBy?: string;
+  startDate?: string;
+  endDate?: string;
+  q?: string;
+  sort?: SortOrder;
+  trendGranularity?: TrendGranularity;
+};
 
 export type ProjectSummary = {
   project: string;
   total: number;
   count: number;
+  average: number;
+  percentage: number;
+};
+
+export type UserSummary = {
+  userId?: string | number | null;
+  username: string;
+  total: number;
+  count: number;
+  average: number;
   percentage: number;
 };
 
@@ -73,15 +80,57 @@ export type PaymentSummary = {
   percentage: number;
 };
 
+export type CategorySummary = {
+  category: string;
+  total: number;
+  count: number;
+  average: number;
+  percentage: number;
+};
+
+export type DateTrendPoint = {
+  bucket: string;
+  label: string;
+  total: number;
+  count: number;
+};
+
 export type DashboardData = {
   total: number;
   averageAmount: number;
   count: number;
-  thisMonth: number;
-  thisWeek: number;
   projectCount: number;
+  userCount: number;
+  highestExpense: number;
+  thisMonth: number;
+  kpis: {
+    totalExpenses: number;
+    transactionCount: number;
+    averageAmount: number;
+    projectCount: number;
+    userCount: number;
+    highestExpense: number;
+    thisMonth: number;
+  };
+  filterOptions: {
+    projects: string[];
+    paidByUsers: string[];
+    consolidatedUsers: string[];
+    createdByUsers: Array<{ id: string | number; name: string }>;
+    categories: string[];
+    paymentTypes: string[];
+  };
   byProject: ProjectSummary[];
+  byUser: UserSummary[];
+  byConsolidatedUser: UserSummary[];
+  byCreatedBy: UserSummary[];
   byPaymentType: PaymentSummary[];
+  byCategory: CategorySummary[];
+  dateTrend: {
+    granularity: 'daily' | 'weekly' | 'monthly';
+    points: DateTrendPoint[];
+  };
+  recentTransactions: Expense[];
   recent: Expense[];
 };
 

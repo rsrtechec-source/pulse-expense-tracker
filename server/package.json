@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js",
+    "import-excel": "node importExcel.js",
     "test": "node --test tests/api.test.js"
   },
   "dependencies": {
@@ -13,7 +14,8 @@
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "multer": "^2.5.0",
-    "pg": "^8.13.1"
+    "pg": "^8.13.1",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "nodemon": "^3.1.7"

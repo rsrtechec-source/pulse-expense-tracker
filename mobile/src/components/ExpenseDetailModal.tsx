@@ -20,12 +20,14 @@ export function ExpenseDetailModal({
   canModify = true,
   onClose,
   onEdit,
+  onArchive,
   onDelete,
 }: {
   expense: Expense | null;
   canModify?: boolean;
   onClose: () => void;
   onEdit: (expense: Expense) => void;
+  onArchive?: (expense: Expense) => void;
   onDelete: (expense: Expense) => void;
 }) {
   const [imageFullscreen, setImageFullscreen] = useState(false);
@@ -95,9 +97,13 @@ export function ExpenseDetailModal({
             <DetailRow icon="briefcase-outline" label="Project Name" value={expense.project} />
             <DetailRow icon="calendar-outline" label="Expense Date" value={`${formatDisplayDate(expense.date)} (${expense.date})`} />
             <DetailRow icon="person-outline" label="Paid By" value={expense.paidBy} />
+            {expense.paidByConsolidated ? (
+              <DetailRow icon="people-circle-outline" label="Consolidated Paid By" value={expense.paidByConsolidated} />
+            ) : null}
             <DetailRow icon="people-outline" label="Paid For" value={expense.paidFor} />
+            {expense.vendor ? <DetailRow icon="storefront-outline" label="Vendor / Payee" value={expense.vendor} /> : null}
             {expense.createdByName ? (
-              <DetailRow icon="person-circle-outline" label="Added By" value={expense.createdByName} />
+              <DetailRow icon="person-circle-outline" label="Created By" value={expense.createdByName} />
             ) : null}
             <DetailRow
               icon="document-text-outline"
@@ -172,8 +178,20 @@ export function ExpenseDetailModal({
                 style={styles.primaryBtn}
               >
                 <Ionicons name="create-outline" size={18} color="#FFFFFF" />
-                <Text style={styles.primaryBtnText}>Edit Expense</Text>
+                <Text style={styles.primaryBtnText}>Edit</Text>
               </Pressable>
+              {onArchive ? (
+                <Pressable
+                  onPress={() => {
+                    onClose();
+                    onArchive(expense);
+                  }}
+                  style={styles.archiveBtn}
+                >
+                  <Ionicons name="archive-outline" size={18} color="#B45309" />
+                  <Text style={styles.archiveBtnText}>Archive</Text>
+                </Pressable>
+              ) : null}
               <Pressable
                 onPress={() => {
                   onClose();
@@ -329,6 +347,19 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   primaryBtnText: { color: '#FFFFFF', fontSize: 14, fontWeight: '800' },
+  archiveBtn: {
+    flex: 1,
+    minHeight: 48,
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+  },
+  archiveBtnText: { color: '#B45309', fontSize: 13, fontWeight: '800' },
   deleteBtn: {
     flex: 1,
     minHeight: 48,

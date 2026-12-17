@@ -25,15 +25,25 @@ import {
 } from '../src/api';
 import {
   CATEGORIES,
-  PAYMENT_COLORS,
   PAYMENT_TYPES,
   SORT_OPTIONS,
   formatDisplayDate,
   formatMoney,
+  formatMoneyExact,
 } from '../src/constants';
 import { computeDashboardData, filterAndSortExpenses } from '../src/utils/calculations';
 import { exportExpensesCsv } from '../src/utils/exportCsv';
-import type { AuthSession, Expense, SortOrder, StorageMode, User } from '../src/types';
+import type {
+  AuthSession,
+  DashboardData,
+  DashboardFilterQuery,
+  Expense,
+  SortOrder,
+  StorageMode,
+  TrendGranularity,
+  User,
+  UserFilterScope,
+} from '../src/types';
 import {
   EmptyState,
   FeedbackBanner,
@@ -43,6 +53,18 @@ import {
   StatCard,
 } from '../src/components/Common';
 import { AuthScreen } from '../src/components/AuthScreen';
+import {
+  DEFAULT_DASHBOARD_FILTERS,
+  DashboardFiltersBar,
+  type DashboardDraftFilters,
+} from '../src/components/DashboardFiltersBar';
+import {
+  CategoryBreakdownPanel,
+  DateTrendPanel,
+  PaymentDonutPanel,
+  ProjectBarChartPanel,
+  UserAnalysisPanel,
+} from '../src/components/DashboardCharts';
 import { ExpenseCard } from '../src/components/ExpenseCard';
 import { ExpenseFormModal } from '../src/components/ExpenseFormModal';
 import { ExpenseDetailModal } from '../src/components/ExpenseDetailModal';
@@ -53,17 +75,50 @@ import { SettingsView } from '../src/components/SettingsView';
 
 type Tab = 'Dashboard' | 'All Expenses' | 'Projects' | 'Settings';
 
+function buildDashboardQuery(
+  filters: DashboardDraftFilters,
+  granularity: TrendGranularity,
+  txSearch: string,
+  txSort: SortOrder,
+): DashboardFilterQuery {
+  const query: DashboardFilterQuery = {
+    trendGranularity: granularity,
+    sort: txSort,
+  };
+  if (filters.projectName !== 'All Projects') query.projectName = filters.projectName;
+  if (filters.username !== 'All Users') {
+    if (filters.userScope === 'consolidated') query.paidByGroup = filters.username;
+    else if (filters.userScope === 'createdBy') query.createdBy = filters.username;
+    else query.username = filters.username;
+  }
+  if (filters.startDate) query.startDate = filters.startDate;
+  if (filters.endDate) query.endDate = filters.endDate;
+  if (txSearch.trim()) query.q = txSearch.trim();
+  return query;
+}
+
 export default function HomeScreen() {
   const [configReady, setConfigReady] = useState(false);
   const [storageMode, setModeState] = useState<StorageMode>(getActiveStorageMode());
   const [authUser, setAuthUser] = useState<User | null>(getAuthUser());
 
   const [items, setItems] = useState<Expense[]>([]);
+  const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
   const [tab, setTab] = useState<Tab>('Dashboard');
   const [loading, setLoading] = useState(true);
+  const [dashboardLoading, setDashboardLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+
+  // Dashboard filters
+  const [draftFilters, setDraftFilters] = useState<DashboardDraftFilters>(DEFAULT_DASHBOARD_FILTERS);
+  const [appliedFilters, setAppliedFilters] = useState<DashboardDraftFilters>(DEFAULT_DASHBOARD_FILTERS);
+  const [trendGranularity, setTrendGranularity] = useState<TrendGranularity>('auto');
+  const [dashTxSearch, setDashTxSearch] = useState('');
+  const [dashTxSort, setDashTxSort] = useState<SortOrder>('newest');
+  const [dashSortPickerOpen, setDashSortPickerOpen] = useState(false);
+  const [dashTxLimit, setDashTxLimit] = useState(25);
 
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Expense | null>(null);
@@ -71,6 +126,7 @@ export default function HomeScreen() {
   const [selectedExpense, setSelectedExpense] = useState<Expense | null>(null);
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
 
+  // All Expenses tab filters
   const [search, setSearch] = useState('');
   const [projectFilter, setProjectFilter] = useState('All');
   const [categoryFilter, setCategoryFilter] = useState('All');
@@ -82,51 +138,90 @@ export default function HomeScreen() {
   const [sortPickerOpen, setSortPickerOpen] = useState(false);
   const [dateFilterTarget, setDateFilterTarget] = useState<'from' | 'to' | null>(null);
 
-  const loadExpenses = useCallback(async (showLoader = false) => {
-    if (showLoader) setLoading(true);
-    try {
-      const cfg = await hydrateClientConfig();
-      setModeState(cfg.storageMode);
-      setAuthUser(cfg.user);
-      setConfigReady(true);
-
-      if (cfg.storageMode === 'server' && !cfg.token) {
-        setItems([]);
+  const fetchDashboard = useCallback(
+    async (
+      filters: DashboardDraftFilters,
+      granularity: TrendGranularity,
+      txSearch: string,
+      txSort: SortOrder,
+      showSpinner = false,
+    ) => {
+      if (showSpinner) setDashboardLoading(true);
+      try {
+        const q = buildDashboardQuery(filters, granularity, txSearch, txSort);
+        const data = await api.dashboard(q);
+        setDashboardData(data);
         setError('');
-        return;
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Unable to load dashboard analytics.');
+      } finally {
+        setDashboardLoading(false);
       }
+    },
+    [],
+  );
 
-      const rows = await api.listExpenses();
-      setItems(rows);
-      setError('');
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Unable to load expenses.');
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, []);
+  const loadAllData = useCallback(
+    async (
+      showLoader = false,
+      overrideFilters?: DashboardDraftFilters,
+      overrideGranularity?: TrendGranularity,
+    ) => {
+      if (showLoader) setLoading(true);
+      try {
+        const cfg = await hydrateClientConfig();
+        setModeState(cfg.storageMode);
+        setAuthUser(cfg.user);
+        setConfigReady(true);
+
+        if (cfg.storageMode === 'server' && !cfg.token) {
+          setItems([]);
+          setDashboardData(null);
+          setError('');
+          return;
+        }
+
+        const activeF = overrideFilters || appliedFilters;
+        const activeG = overrideGranularity || trendGranularity;
+        const query = buildDashboardQuery(activeF, activeG, dashTxSearch, dashTxSort);
+
+        const [rows, dash] = await Promise.all([api.listExpenses(), api.dashboard(query)]);
+        setItems(rows);
+        setDashboardData(dash);
+        setError('');
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Unable to load expenses.');
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [appliedFilters, trendGranularity, dashTxSearch, dashTxSort],
+  );
 
   useEffect(() => {
     setOnUnauthorized(() => {
       setAuthUser(null);
       setItems([]);
+      setDashboardData(null);
     });
     return () => setOnUnauthorized(null);
   }, []);
 
   useEffect(() => {
-    loadExpenses(true);
-  }, [loadExpenses]);
+    loadAllData(true);
+    // Initial hydration & fetch on mount only; filter updates trigger targeted fetchDashboard calls
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
       if (state === 'active' && getActiveStorageMode() === 'server' && getAuthUser()) {
-        loadExpenses(false);
+        loadAllData(false);
       }
     });
     return () => subscription.remove();
-  }, [loadExpenses]);
+  }, [loadAllData]);
 
   useEffect(() => {
     if (!successMsg) return;
@@ -134,7 +229,16 @@ export default function HomeScreen() {
     return () => clearTimeout(timer);
   }, [successMsg]);
 
-  const dashboard = useMemo(() => computeDashboardData(items), [items]);
+  // Fallback local computation before first server dashboard arrives
+  const activeDashboard = useMemo(() => {
+    if (dashboardData) return dashboardData;
+    return computeDashboardData(
+      items,
+      buildDashboardQuery(appliedFilters, trendGranularity, dashTxSearch, dashTxSort),
+    );
+  }, [dashboardData, items, appliedFilters, trendGranularity, dashTxSearch, dashTxSort]);
+
+  const unfilteredSummary = useMemo(() => computeDashboardData(items), [items]);
 
   const projects = useMemo(
     () => Array.from(new Set(items.map((e) => e.project).filter(Boolean))).sort(),
@@ -143,6 +247,16 @@ export default function HomeScreen() {
 
   const knownPayers = useMemo(
     () => Array.from(new Set(items.map((e) => e.paidBy).filter(Boolean))).sort(),
+    [items],
+  );
+
+  const allCategories = useMemo(
+    () => Array.from(new Set([...CATEGORIES, ...items.map((e) => e.category).filter(Boolean)])),
+    [items],
+  );
+
+  const allPaymentTypes = useMemo(
+    () => Array.from(new Set([...PAYMENT_TYPES, ...items.map((e) => e.paymentType).filter(Boolean)])),
     [items],
   );
 
@@ -166,7 +280,7 @@ export default function HomeScreen() {
     [filteredItems],
   );
 
-  const hasActiveFilters =
+  const hasActiveListFilters =
     search.trim() !== '' ||
     projectFilter !== 'All' ||
     categoryFilter !== 'All' ||
@@ -176,7 +290,7 @@ export default function HomeScreen() {
     toDate !== '' ||
     sortOrder !== 'newest';
 
-  const resetFilters = () => {
+  const resetListFilters = () => {
     setSearch('');
     setProjectFilter('All');
     setCategoryFilter('All');
@@ -186,6 +300,77 @@ export default function HomeScreen() {
     setToDate('');
     setSortOrder('newest');
   };
+
+  // Dashboard Filter Handlers
+  const handleApplyDashboardFilters = async () => {
+    setAppliedFilters(draftFilters);
+    setDashTxLimit(25);
+    await fetchDashboard(draftFilters, trendGranularity, dashTxSearch, dashTxSort, true);
+  };
+
+  const handleResetDashboardFilters = async () => {
+    setDraftFilters(DEFAULT_DASHBOARD_FILTERS);
+    setAppliedFilters(DEFAULT_DASHBOARD_FILTERS);
+    setTrendGranularity('auto');
+    setDashTxSearch('');
+    setDashTxSort('newest');
+    setDashTxLimit(25);
+    await fetchDashboard(DEFAULT_DASHBOARD_FILTERS, 'auto', '', 'newest', true);
+  };
+
+  const handleChartSelectProject = async (project: string) => {
+    const nextProject = appliedFilters.projectName === project ? 'All Projects' : project;
+    const nextFilters = { ...appliedFilters, projectName: nextProject };
+    setDraftFilters(nextFilters);
+    setAppliedFilters(nextFilters);
+    setDashTxLimit(25);
+    await fetchDashboard(nextFilters, trendGranularity, dashTxSearch, dashTxSort, true);
+  };
+
+  const handleChartSelectUser = async (scope: UserFilterScope, value: string) => {
+    const isToggleOff = appliedFilters.userScope === scope && appliedFilters.username === value;
+    const nextFilters: DashboardDraftFilters = isToggleOff
+      ? { ...appliedFilters, userScope: scope, username: 'All Users' }
+      : { ...appliedFilters, userScope: scope, username: value };
+    setDraftFilters(nextFilters);
+    setAppliedFilters(nextFilters);
+    setDashTxLimit(25);
+    await fetchDashboard(nextFilters, trendGranularity, dashTxSearch, dashTxSort, true);
+  };
+
+  const handleTrendGranularityChange = async (granularity: TrendGranularity) => {
+    setTrendGranularity(granularity);
+    await fetchDashboard(appliedFilters, granularity, dashTxSearch, dashTxSort, true);
+  };
+
+  const handleDashTxSortChange = async (nextSort: SortOrder) => {
+    setDashTxSort(nextSort);
+    await fetchDashboard(appliedFilters, trendGranularity, dashTxSearch, nextSort, true);
+  };
+
+  const dashFilteredTransactions = useMemo(() => {
+    const q = dashTxSearch.trim().toLowerCase();
+    const base = activeDashboard.recentTransactions || [];
+    if (!q) return base;
+    return base.filter((e) =>
+      [
+        e.project,
+        e.description,
+        e.paidBy,
+        e.paidByConsolidated || '',
+        e.paidFor,
+        e.vendor || '',
+        e.createdByName || '',
+        e.category,
+        e.paymentType,
+        e.date,
+        String(e.amount),
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [activeDashboard.recentTransactions, dashTxSearch]);
 
   const openCreate = (presetProject?: string) => {
     setEditing(null);
@@ -203,7 +388,7 @@ export default function HomeScreen() {
     setFormOpen(false);
     setEditing(null);
     setDefaultProjectForForm(undefined);
-    await loadExpenses();
+    await loadAllData(false);
     setSuccessMsg(
       mode === 'created'
         ? `Added ${formatMoney(saved.amount)} expense for ${saved.project}.`
@@ -211,10 +396,34 @@ export default function HomeScreen() {
     );
   };
 
+  const executeArchiveExpense = async (expense: Expense) => {
+    try {
+      await api.archiveExpense(expense.id);
+      await loadAllData(false);
+      setSuccessMsg(`Archived ${expense.project} expense.`);
+    } catch (e) {
+      Alert.alert('Archive failed', e instanceof Error ? e.message : 'Unable to archive this expense.');
+    }
+  };
+
+  const confirmArchiveExpense = (expense: Expense) => {
+    const prompt = `Archive the ${formatMoney(Number(expense.amount))} expense for ${expense.project}? It will be hidden from active totals while preserving audit history.`;
+    if (Platform.OS === 'web' && typeof globalThis.confirm === 'function') {
+      if (globalThis.confirm(`Archive expense?\n\n${prompt}`)) {
+        executeArchiveExpense(expense);
+      }
+      return;
+    }
+    Alert.alert('Archive expense?', prompt, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Archive', onPress: () => executeArchiveExpense(expense) },
+    ]);
+  };
+
   const executeDeleteExpense = async (expense: Expense) => {
     try {
       await api.deleteExpense(expense.id);
-      await loadExpenses();
+      await loadAllData(false);
       setSuccessMsg(`Deleted ${expense.project} expense.`);
     } catch (e) {
       Alert.alert('Delete failed', e instanceof Error ? e.message : 'Unable to delete this expense.');
@@ -239,9 +448,9 @@ export default function HomeScreen() {
     ]);
   };
 
-  const handleExportFiltered = async () => {
+  const handleExportList = async (list: Expense[], label: string) => {
     try {
-      await exportExpensesCsv(filteredItems, projectFilter === 'All' ? 'filtered' : projectFilter);
+      await exportExpensesCsv(list, label);
     } catch (err) {
       Alert.alert('Export failed', err instanceof Error ? err.message : 'Unable to export CSV.');
     }
@@ -249,21 +458,21 @@ export default function HomeScreen() {
 
   const refresh = () => {
     setRefreshing(true);
-    loadExpenses();
+    loadAllData(false);
   };
 
   const handleAuthenticated = async (session: AuthSession) => {
     setAuthUser(session.user);
     setModeState('server');
     setTab('Dashboard');
-    await loadExpenses(true);
+    await loadAllData(true);
   };
 
   const handleSwitchToOffline = async () => {
     setModeState('local');
     setAuthUser(null);
     setTab('Dashboard');
-    await loadExpenses(true);
+    await loadAllData(true);
   };
 
   if (configReady && storageMode === 'server' && !authUser) {
@@ -271,6 +480,7 @@ export default function HomeScreen() {
   }
 
   const currentSortLabel = SORT_OPTIONS.find((s) => s.value === sortOrder)?.label || 'Newest first';
+  const currentDashSortLabel = SORT_OPTIONS.find((s) => s.value === dashTxSort)?.label || 'Newest first';
   const checkCanModify = (exp: Expense) => canModifyExpense(exp, authUser, storageMode);
 
   return (
@@ -299,7 +509,7 @@ export default function HomeScreen() {
           </View>
           <View style={styles.headerBottomRow}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.headerTitle}>Business expenses, clearly tracked.</Text>
+              <Text style={styles.headerTitle}>Financial Intelligence Dashboard</Text>
               <Text style={styles.headerCaption}>
                 {storageMode === 'server' && authUser
                   ? `Signed in as ${authUser.name} (${authUser.role})`
@@ -315,7 +525,7 @@ export default function HomeScreen() {
           type="error"
           title="Backend connection error"
           message={error}
-          onRetry={() => loadExpenses(true)}
+          onRetry={() => loadAllData(true)}
         />
       ) : null}
 
@@ -337,133 +547,139 @@ export default function HomeScreen() {
         {loading && tab !== 'Settings' ? (
           <View style={styles.loading}>
             <ActivityIndicator size="large" color="#5145C8" />
-            <Text style={styles.loadingText}>Loading expense records...</Text>
+            <Text style={styles.loadingText}>Loading financial dashboard...</Text>
           </View>
         ) : tab === 'Dashboard' ? (
           <>
+            <DashboardFiltersBar
+              draft={draftFilters}
+              applied={appliedFilters}
+              filterOptions={activeDashboard.filterOptions}
+              loading={dashboardLoading}
+              onDraftChange={setDraftFilters}
+              onApply={handleApplyDashboardFilters}
+              onReset={handleResetDashboardFilters}
+            />
+
             <View style={styles.sectionHead}>
               <View>
-                <Text style={styles.eyebrow}>FINANCIAL OVERVIEW</Text>
-                <Text style={styles.sectionTitle}>Dashboard</Text>
+                <Text style={styles.eyebrow}>DYNAMIC FINANCIAL KPI SUMMARY</Text>
+                <Text style={styles.sectionTitle}>Overview</Text>
               </View>
-              <Text style={styles.updatedText}>{dashboard.count} records</Text>
+              {dashboardLoading ? (
+                <ActivityIndicator size="small" color="#5145C8" />
+              ) : (
+                <Text style={styles.updatedText}>{activeDashboard.kpis.transactionCount} records</Text>
+              )}
             </View>
 
             <View style={styles.statsGrid}>
               <StatCard
-                label="Overall Expenses"
-                value={formatMoney(dashboard.total)}
-                note="All recorded spending"
+                label="Total Expenses"
+                value={formatMoneyExact(activeDashboard.kpis.totalExpenses)}
+                note="Filtered spending total"
                 icon="wallet-outline"
                 tone="purple"
               />
               <StatCard
-                label="This Month"
-                value={formatMoney(dashboard.thisMonth)}
-                note="Current calendar month"
-                icon="calendar-outline"
-                tone="mint"
-              />
-              <StatCard
-                label="This Week"
-                value={formatMoney(dashboard.thisWeek)}
-                note="Since Monday"
-                icon="trending-up-outline"
-                tone="orange"
-              />
-              <StatCard
                 label="Transactions"
-                value={String(dashboard.count)}
-                note="Total saved entries"
+                value={String(activeDashboard.kpis.transactionCount)}
+                note="Matching entries"
                 icon="receipt-outline"
                 tone="blue"
               />
               <StatCard
-                label="Total Projects"
-                value={String(dashboard.projectCount)}
-                note="Active cost centers"
+                label="Average Expense"
+                value={formatMoneyExact(activeDashboard.kpis.averageAmount)}
+                note="Per transaction"
+                icon="analytics-outline"
+                tone="mint"
+              />
+              <StatCard
+                label="Projects"
+                value={String(activeDashboard.kpis.projectCount)}
+                note="Active sites / projects"
                 icon="briefcase-outline"
                 tone="teal"
               />
               <StatCard
-                label="Average Expense"
-                value={formatMoney(dashboard.averageAmount)}
-                note="Per transaction"
-                icon="analytics-outline"
+                label="Users"
+                value={String(activeDashboard.kpis.userCount)}
+                note="Distinct payers / users"
+                icon="people-outline"
+                tone="orange"
+              />
+              <StatCard
+                label="Highest Expense"
+                value={formatMoneyExact(activeDashboard.kpis.highestExpense)}
+                note="Peak single entry"
+                icon="trending-up-outline"
                 tone="rose"
               />
             </View>
 
-            <Panel
-              title="Project-Wise Expenses"
-              subtitle="Share of overall spending by project"
-              action={dashboard.projectCount ? 'View all ›' : undefined}
-              onActionPress={dashboard.projectCount ? () => setTab('Projects') : undefined}
-            >
-              {dashboard.byProject.length ? (
-                dashboard.byProject.slice(0, 6).map((p) => (
-                  <Pressable
-                    key={p.project}
-                    onPress={() => setSelectedProject(p.project)}
-                    style={styles.breakdownRow}
-                  >
-                    <View style={styles.breakdownTop}>
-                      <Text style={styles.breakdownName} numberOfLines={1}>
-                        {p.project}
-                      </Text>
-                      <Text style={styles.breakdownValue}>
-                        {formatMoney(p.total)} · {p.percentage.toFixed(1)}%
-                      </Text>
-                    </View>
-                    <View style={styles.barTrack}>
-                      <View style={[styles.barFill, { width: `${Math.max(3, p.percentage)}%` }]} />
-                    </View>
-                    <Text style={styles.breakdownHint}>
-                      {p.count} transaction{p.count === 1 ? '' : 's'} · Tap to view project summary
-                    </Text>
-                  </Pressable>
-                ))
-              ) : (
-                <EmptyState
-                  title="No project expenses yet"
-                  text="Add your first expense to track project-wise budgets."
-                />
-              )}
-            </Panel>
+            <ProjectBarChartPanel
+              byProject={activeDashboard.byProject}
+              selectedProject={appliedFilters.projectName}
+              onSelectProject={handleChartSelectProject}
+            />
 
-            <Panel title="Payment Method Breakdown" subtitle="Totals across all supported payment modes">
-              {dashboard.byPaymentType.map((p, index) => {
-                const color = PAYMENT_COLORS[p.type] || '#5145C8';
-                return (
-                  <View
-                    key={p.type}
-                    style={[styles.paymentRow, index === 0 && { borderTopWidth: 0, paddingTop: 2 }]}
-                  >
-                    <View style={styles.paymentLabel}>
-                      <View style={[styles.paymentDot, { backgroundColor: color }]} />
-                      <View>
-                        <Text style={styles.paymentName}>{p.type}</Text>
-                        <Text style={styles.paymentCount}>
-                          {p.count} txn{p.count === 1 ? '' : 's'} ({p.percentage.toFixed(1)}%)
-                        </Text>
-                      </View>
-                    </View>
-                    <Text style={[styles.paymentAmount, p.total === 0 && styles.paymentZero]}>
-                      {formatMoney(p.total)}
-                    </Text>
-                  </View>
-                );
-              })}
-            </Panel>
+            <UserAnalysisPanel
+              dashboard={activeDashboard}
+              activeScope={appliedFilters.userScope}
+              selectedUsername={appliedFilters.username}
+              onSelectUser={handleChartSelectUser}
+            />
+
+            <DateTrendPanel
+              dateTrend={activeDashboard.dateTrend}
+              selectedGranularity={trendGranularity}
+              onChangeGranularity={handleTrendGranularityChange}
+            />
+
+            <PaymentDonutPanel
+              byPaymentType={activeDashboard.byPaymentType}
+              totalExpenses={activeDashboard.kpis.totalExpenses}
+            />
+
+            <CategoryBreakdownPanel byCategory={activeDashboard.byCategory} />
 
             <Panel
-              title="Recent Transactions"
-              subtitle="Tap any transaction for complete details"
-              action={items.length ? 'See all ›' : undefined}
-              onActionPress={items.length ? () => setTab('All Expenses') : undefined}
+              title="Filtered Expense Transactions"
+              subtitle={`${dashFilteredTransactions.length} matching record${dashFilteredTransactions.length === 1 ? '' : 's'} · ${currentDashSortLabel}`}
+              action={dashFilteredTransactions.length ? 'Export CSV' : undefined}
+              onActionPress={
+                dashFilteredTransactions.length
+                  ? () => handleExportList(dashFilteredTransactions, appliedFilters.projectName)
+                  : undefined
+              }
             >
-              {dashboard.recent.length ? (
-                dashboard.recent.map((expense) => (
+              <View style={styles.searchRow}>
+                <View style={styles.searchBox}>
+                  <Ionicons name="search" color="#8A91A6" size={17} />
+                  <TextInput
+                    value={dashTxSearch}
+                    onChangeText={setDashTxSearch}
+                    placeholder="Search vendor, project, description..."
+                    placeholderTextColor="#9AA1B2"
+                    style={styles.searchInput}
+                  />
+                  {dashTxSearch ? (
+                    <Pressable onPress={() => setDashTxSearch('')} hitSlop={8}>
+                      <Ionicons name="close-circle" size={17} color="#9AA1B2" />
+                    </Pressable>
+                  ) : null}
+                </View>
+                <Pressable onPress={() => setDashSortPickerOpen(true)} style={styles.sortBtn}>
+                  <Ionicons name="swap-vertical" size={16} color="#5145C8" />
+                  <Text style={styles.sortBtnText}>
+                    {dashTxSort === 'newest' ? 'Newest' : dashTxSort === 'oldest' ? 'Oldest' : dashTxSort === 'highest' ? 'High ₹' : 'Low ₹'}
+                  </Text>
+                </Pressable>
+              </View>
+
+              <View style={{ marginTop: 12 }}>
+                {dashFilteredTransactions.slice(0, dashTxLimit).map((expense) => (
                   <ExpenseCard
                     key={String(expense.id)}
                     expense={expense}
@@ -472,13 +688,26 @@ export default function HomeScreen() {
                     onEdit={() => openEdit(expense)}
                     onDelete={() => confirmDeleteExpense(expense)}
                   />
-                ))
-              ) : (
-                <EmptyState
-                  title="Nothing recorded yet"
-                  text="Tap Add Expense to record your first business transaction."
-                />
-              )}
+                ))}
+
+                {!dashFilteredTransactions.length ? (
+                  <EmptyState
+                    title="No matching transactions"
+                    text="Try adjusting or resetting your dashboard filters."
+                  />
+                ) : null}
+
+                {dashFilteredTransactions.length > dashTxLimit ? (
+                  <Pressable
+                    onPress={() => setDashTxLimit((n) => n + 25)}
+                    style={styles.loadMoreBtn}
+                  >
+                    <Text style={styles.loadMoreText}>
+                      Show more ({dashFilteredTransactions.length - dashTxLimit} remaining)
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
             </Panel>
           </>
         ) : tab === 'All Expenses' ? (
@@ -490,7 +719,10 @@ export default function HomeScreen() {
               </View>
               <View style={styles.headActions}>
                 {filteredItems.length > 0 ? (
-                  <Pressable style={styles.exportChipBtn} onPress={handleExportFiltered}>
+                  <Pressable
+                    style={styles.exportChipBtn}
+                    onPress={() => handleExportList(filteredItems, projectFilter === 'All' ? 'filtered' : projectFilter)}
+                  >
                     <Ionicons name="download-outline" color="#5145C8" size={16} />
                     <Text style={styles.exportChipText}>CSV</Text>
                   </Pressable>
@@ -508,7 +740,7 @@ export default function HomeScreen() {
                 <TextInput
                   value={search}
                   onChangeText={setSearch}
-                  placeholder="Search project, payer, description..."
+                  placeholder="Search project, vendor, payer, description..."
                   placeholderTextColor="#9AA1B2"
                   style={styles.searchInput}
                 />
@@ -529,7 +761,7 @@ export default function HomeScreen() {
             {storageMode === 'server' && authUser ? (
               <View style={styles.scopeRow}>
                 <FilterChip label="All Team Expenses" active={!onlyMine} onPress={() => setOnlyMine(false)} />
-                <FilterChip label="Added by Me" active={onlyMine} onPress={() => setOnlyMine(true)} />
+                <FilterChip label="Created by Me" active={onlyMine} onPress={() => setOnlyMine(true)} />
               </View>
             ) : null}
 
@@ -547,7 +779,7 @@ export default function HomeScreen() {
 
             <Text style={styles.filterLabel}>CATEGORY</Text>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipList}>
-              {['All', ...CATEGORIES].map((name) => (
+              {['All', ...allCategories].map((name) => (
                 <FilterChip
                   key={name}
                   label={name}
@@ -559,7 +791,7 @@ export default function HomeScreen() {
 
             <Text style={styles.filterLabel}>PAYMENT TYPE</Text>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipList}>
-              {['All', ...PAYMENT_TYPES].map((name) => (
+              {['All', ...allPaymentTypes].map((name) => (
                 <FilterChip
                   key={name}
                   label={name}
@@ -590,13 +822,13 @@ export default function HomeScreen() {
                 <Text style={styles.listSummaryText}>
                   {filteredItems.length} transaction{filteredItems.length === 1 ? '' : 's'} · {currentSortLabel}
                 </Text>
-                {hasActiveFilters ? (
-                  <Pressable onPress={resetFilters}>
+                {hasActiveListFilters ? (
+                  <Pressable onPress={resetListFilters}>
                     <Text style={styles.clearFiltersText}>Clear all filters</Text>
                   </Pressable>
                 ) : null}
               </View>
-              <Text style={styles.listSummaryAmount}>{formatMoney(filteredTotal)}</Text>
+              <Text style={styles.listSummaryAmount}>{formatMoneyExact(filteredTotal)}</Text>
             </View>
 
             {filteredItems.map((expense) => (
@@ -624,10 +856,10 @@ export default function HomeScreen() {
                 <Text style={styles.eyebrow}>PROJECT COST TRACKING</Text>
                 <Text style={styles.sectionTitle}>Projects</Text>
               </View>
-              <Text style={styles.updatedText}>{dashboard.projectCount} active</Text>
+              <Text style={styles.updatedText}>{unfilteredSummary.projectCount} active</Text>
             </View>
 
-            {dashboard.byProject.map((project) => (
+            {unfilteredSummary.byProject.map((project) => (
               <Pressable
                 key={project.project}
                 onPress={() => setSelectedProject(project.project)}
@@ -646,7 +878,7 @@ export default function HomeScreen() {
                     </Text>
                   </View>
                   <View style={{ alignItems: 'flex-end' }}>
-                    <Text style={styles.projectAmount}>{formatMoney(project.total)}</Text>
+                    <Text style={styles.projectAmount}>{formatMoneyExact(project.total)}</Text>
                     <Text style={styles.projectView}>Summary ›</Text>
                   </View>
                 </View>
@@ -656,7 +888,7 @@ export default function HomeScreen() {
               </Pressable>
             ))}
 
-            {!dashboard.byProject.length ? (
+            {!unfilteredSummary.byProject.length ? (
               <EmptyState
                 title="No projects yet"
                 text="Projects appear automatically when you add your first expense."
@@ -666,10 +898,11 @@ export default function HomeScreen() {
         ) : (
           <SettingsView
             expenses={items}
-            onEndpointUpdated={() => loadExpenses(true)}
+            onEndpointUpdated={() => loadAllData(true)}
             onSignedOut={() => {
               setAuthUser(null);
               setItems([]);
+              setDashboardData(null);
             }}
           />
         )}
@@ -729,13 +962,14 @@ export default function HomeScreen() {
         canModify={selectedExpense ? checkCanModify(selectedExpense) : false}
         onClose={() => setSelectedExpense(null)}
         onEdit={openEdit}
+        onArchive={confirmArchiveExpense}
         onDelete={confirmDeleteExpense}
       />
 
       <ProjectDetailModal
         projectName={selectedProject}
         expenses={items}
-        overallTotal={dashboard.total}
+        overallTotal={unfilteredSummary.total}
         canModifyExpense={checkCanModify}
         onClose={() => setSelectedProject(null)}
         onAddExpense={(proj) => openCreate(proj)}
@@ -761,6 +995,15 @@ export default function HomeScreen() {
         value={sortOrder}
         onSelect={(val) => setSortOrder(val as SortOrder)}
         onClose={() => setSortPickerOpen(false)}
+      />
+
+      <PickerModal
+        visible={dashSortPickerOpen}
+        title="Sort Dashboard Transactions"
+        options={SORT_OPTIONS.map((opt) => ({ label: opt.label, value: opt.value }))}
+        value={dashTxSort}
+        onSelect={(val) => handleDashTxSortChange(val as SortOrder)}
+        onClose={() => setDashSortPickerOpen(false)}
       />
 
       <DatePickerModal
@@ -820,15 +1063,15 @@ const styles = StyleSheet.create({
   },
   headerAddText: { color: '#252058', fontSize: 12, fontWeight: '900' },
   headerBottomRow: { flexDirection: 'row', alignItems: 'flex-end', marginTop: 16 },
-  headerTitle: { color: '#FFFFFF', fontSize: 21, fontWeight: '900' },
+  headerTitle: { color: '#FFFFFF', fontSize: 20, fontWeight: '900' },
   headerCaption: { color: '#DCD9FF', fontSize: 12, marginTop: 4 },
   mainScroll: { flex: 1 },
   content: { padding: 16, paddingBottom: 28 },
   loading: { paddingVertical: 80, alignItems: 'center', gap: 12 },
   loadingText: { color: '#7D8398', fontSize: 13, fontWeight: '600' },
-  sectionHead: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 14 },
+  sectionHead: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 12 },
   eyebrow: { color: '#7D75CB', fontSize: 11, fontWeight: '800', letterSpacing: 1.2 },
-  sectionTitle: { color: '#211F3D', fontSize: 24, fontWeight: '900', marginTop: 2 },
+  sectionTitle: { color: '#211F3D', fontSize: 23, fontWeight: '900', marginTop: 2 },
   updatedText: { color: '#7D8398', fontSize: 12, fontWeight: '700', paddingBottom: 4 },
   headActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   exportChipBtn: {
@@ -842,27 +1085,14 @@ const styles = StyleSheet.create({
   },
   exportChipText: { color: '#5145C8', fontSize: 12, fontWeight: '800' },
   statsGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
-  breakdownRow: { marginBottom: 14 },
-  breakdownTop: { flexDirection: 'row', justifyContent: 'space-between', gap: 12 },
-  breakdownName: { color: '#393B54', fontSize: 13, fontWeight: '800', flex: 1 },
-  breakdownValue: { color: '#211F3D', fontSize: 13, fontWeight: '800' },
-  barTrack: { height: 8, backgroundColor: '#F0EFF8', borderRadius: 9, marginTop: 7, overflow: 'hidden' },
-  barFill: { height: 8, backgroundColor: '#5145C8', borderRadius: 9 },
-  breakdownHint: { color: '#8E94A8', fontSize: 11, marginTop: 4 },
-  paymentRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
+  loadMoreBtn: {
     alignItems: 'center',
-    paddingVertical: 10,
-    borderTopWidth: 1,
-    borderTopColor: '#F1F2F7',
+    paddingVertical: 12,
+    borderRadius: 12,
+    backgroundColor: '#F0EEFF',
+    marginTop: 6,
   },
-  paymentLabel: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  paymentDot: { width: 10, height: 10, borderRadius: 5 },
-  paymentName: { color: '#393B54', fontSize: 13, fontWeight: '700' },
-  paymentCount: { color: '#8E94A8', fontSize: 11, marginTop: 1 },
-  paymentAmount: { color: '#211F3D', fontSize: 14, fontWeight: '800' },
-  paymentZero: { color: '#9BA1B4', fontWeight: '600' },
+  loadMoreText: { color: '#5145C8', fontSize: 13, fontWeight: '800' },
   bottomNav: {
     height: 66,
     backgroundColor: '#FFFFFF',

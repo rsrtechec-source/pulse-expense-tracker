@@ -36,7 +36,9 @@ type FormState = {
   paymentType: string;
   category: string;
   paidBy: string;
+  paidByConsolidated: string;
   paidFor: string;
+  vendor: string;
   description: string;
   receipt: string;
 };
@@ -76,7 +78,9 @@ export function ExpenseFormModal({
     paymentType: 'UPI',
     category: 'Other',
     paidBy: '',
+    paidByConsolidated: '',
     paidFor: '',
+    vendor: '',
     description: '',
     receipt: '',
   });
@@ -103,7 +107,9 @@ export function ExpenseFormModal({
         paymentType: editing.paymentType || 'UPI',
         category: editing.category || 'Other',
         paidBy: editing.paidBy || '',
+        paidByConsolidated: editing.paidByConsolidated || '',
         paidFor: editing.paidFor || '',
+        vendor: editing.vendor || '',
         description: editing.description || '',
         receipt: editing.receipt || '',
       });
@@ -115,7 +121,9 @@ export function ExpenseFormModal({
         paymentType: 'UPI',
         category: 'Other',
         paidBy: defaultPaidBy || '',
+        paidByConsolidated: '',
         paidFor: '',
+        vendor: '',
         description: '',
         receipt: '',
       });
@@ -232,7 +240,9 @@ export function ExpenseFormModal({
         paymentType: form.paymentType,
         category: form.category,
         paidBy: form.paidBy.trim(),
+        paidByConsolidated: form.paidByConsolidated.trim(),
         paidFor: form.paidFor.trim(),
+        vendor: form.vendor.trim(),
         description: form.description.trim(),
         receipt: receiptUrl,
       };
@@ -398,6 +408,31 @@ export function ExpenseFormModal({
                 style={[styles.input, errors.paidFor && styles.inputError]}
               />
             </FormField>
+
+            <View style={styles.twoCol}>
+              <View style={{ flex: 1 }}>
+                <FormField label="Vendor / Payee">
+                  <TextInput
+                    value={form.vendor}
+                    onChangeText={(v) => setField('vendor', v)}
+                    placeholder="Supplier / shop name"
+                    placeholderTextColor="#9AA1B2"
+                    style={styles.input}
+                  />
+                </FormField>
+              </View>
+              <View style={{ flex: 1 }}>
+                <FormField label="Consolidated Paid By">
+                  <TextInput
+                    value={form.paidByConsolidated}
+                    onChangeText={(v) => setField('paidByConsolidated', v)}
+                    placeholder="Optional group name"
+                    placeholderTextColor="#9AA1B2"
+                    style={styles.input}
+                  />
+                </FormField>
+              </View>
+            </View>
 
             <FormField label="Description">
               <TextInput

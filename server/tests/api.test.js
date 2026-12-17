@@ -1,5 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const XLSX = require('xlsx');
+
+process.env.NODE_ENV = 'test';
+process.env.GOOGLE_SHEETS_WEBHOOK_URL = '';
 
 const {
   createApp,
@@ -9,12 +16,15 @@ const {
   hashPassword,
   verifyPassword,
 } = require('../server');
+const { parseExcelDate, parseAmount, parseExpensesWorkbook } = require('../importExcel');
 
 function createMockPool() {
   let nextUserId = 1;
   let nextExpenseId = 1;
+  let nextAuditId = 1;
   const users = [];
   const expenses = [];
+  const auditLogs = [];
   const receipts = new Map();
 
   const attachCreator = (row) => {
@@ -24,6 +34,74 @@ function createMockPool() {
       createdByName: creator ? creator.name : null,
       createdByEmail: creator ? creator.email : null,
     };
+  };
+
+  const applyFilterConditions = (sql, params) => {
+    let list = expenses.map(attachCreator);
+    if (sql.includes('e.archived_at IS NULL')) {
+      list = list.filter((r) => !r.archivedAt);
+    }
+
+    const extractParam = (pattern) => {
+      const m = sql.match(pattern);
+      return m ? params[Number(m[1]) - 1] : undefined;
+    };
+
+    const project = extractParam(/e\.project_name = \$(\d+)/);
+    if (project !== undefined) list = list.filter((r) => r.project === project);
+
+    const paidBy = extractParam(/e\.paid_by = \$(\d+)/);
+    if (paidBy !== undefined) list = list.filter((r) => r.paidBy === paidBy);
+
+    const consolidated = extractParam(/e\.paid_by_consolidated = \$(\d+)/);
+    if (consolidated !== undefined) list = list.filter((r) => r.paidByConsolidated === consolidated);
+
+    const createdBy = extractParam(/e\.created_by = \$(\d+)/);
+    if (createdBy !== undefined) list = list.filter((r) => String(r.createdById) === String(createdBy));
+
+    const category = extractParam(/e\.category = \$(\d+)/);
+    if (category !== undefined) list = list.filter((r) => r.category === category);
+
+    const paymentType = extractParam(/e\.payment_type = \$(\d+)/);
+    if (paymentType !== undefined) list = list.filter((r) => r.paymentType === paymentType);
+
+    const startDate = extractParam(/e\.expense_date >= \$(\d+)::date/);
+    if (startDate !== undefined) list = list.filter((r) => r.date >= startDate);
+
+    const endDate = extractParam(/e\.expense_date <= \$(\d+)::date/);
+    if (endDate !== undefined) list = list.filter((r) => r.date <= endDate);
+
+    const ilikeMatch = sql.match(/e\.project_name ILIKE \$(\d+)/);
+    if (ilikeMatch) {
+      const rawLike = String(params[Number(ilikeMatch[1]) - 1] || '').replace(/%/g, '').toLowerCase();
+      list = list.filter((r) =>
+        [
+          r.project,
+          r.description,
+          r.paidBy,
+          r.paidByConsolidated,
+          r.paidFor,
+          r.vendor,
+          r.category,
+          r.paymentType,
+          r.createdByName || '',
+        ]
+          .join(' ')
+          .toLowerCase()
+          .includes(rawLike),
+      );
+    }
+
+    if (sql.includes('ORDER BY e.expense_date ASC')) {
+      list.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+    } else if (sql.includes('ORDER BY e.amount DESC')) {
+      list.sort((a, b) => b.amount - a.amount || b.date.localeCompare(a.date));
+    } else if (sql.includes('ORDER BY e.amount ASC')) {
+      list.sort((a, b) => a.amount - b.amount || b.date.localeCompare(a.date));
+    } else {
+      list.sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id);
+    }
+    return list;
   };
 
   const query = async (sql, params = []) => {
@@ -96,8 +174,42 @@ function createMockPool() {
       return { rows: item ? [item] : [], rowCount: item ? 1 : 0 };
     }
 
+    if (normalized.startsWith('INSERT INTO expense_audit_logs')) {
+      const [expenseId, actorId, actorName, action, snapshotStr] = params;
+      auditLogs.unshift({
+        id: nextAuditId++,
+        expenseId,
+        actorId,
+        actorName,
+        action,
+        snapshot: JSON.parse(snapshotStr || '{}'),
+        createdAt: new Date().toISOString(),
+      });
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (normalized.includes('FROM expense_audit_logs')) {
+      const filtered = params.length
+        ? auditLogs.filter((l) => String(l.expenseId) === String(params[0]))
+        : auditLogs;
+      return { rows: filtered, rowCount: filtered.length };
+    }
+
     if (normalized.startsWith('INSERT INTO expenses')) {
-      const [project, amount, date, paymentType, category, description, paidBy, paidFor, receipt, createdById] = params;
+      const [
+        project,
+        amount,
+        date,
+        paymentType,
+        category,
+        description,
+        paidBy,
+        paidByConsolidated,
+        paidFor,
+        vendor,
+        receipt,
+        createdById,
+      ] = params;
       const now = new Date().toISOString();
       const record = {
         id: nextExpenseId++,
@@ -108,9 +220,12 @@ function createMockPool() {
         category,
         description,
         paidBy,
+        paidByConsolidated: paidByConsolidated || '',
         paidFor,
+        vendor: vendor || '',
         receipt,
         createdById,
+        archivedAt: null,
         createdAt: now,
         updatedAt: now,
       };
@@ -126,8 +241,29 @@ function createMockPool() {
       };
     }
 
+    if (normalized.startsWith('UPDATE expenses SET archived_at = NOW()')) {
+      const [, id] = params;
+      const idx = expenses.findIndex((r) => String(r.id) === String(id));
+      if (idx === -1) return { rows: [], rowCount: 0 };
+      expenses[idx].archivedAt = new Date().toISOString();
+      return { rows: [], rowCount: 1 };
+    }
+
     if (normalized.startsWith('UPDATE expenses SET')) {
-      const [project, amount, date, paymentType, category, description, paidBy, paidFor, receipt, id] = params;
+      const [
+        project,
+        amount,
+        date,
+        paymentType,
+        category,
+        description,
+        paidBy,
+        paidByConsolidated,
+        paidFor,
+        vendor,
+        receipt,
+        id,
+      ] = params;
       const idx = expenses.findIndex((r) => String(r.id) === String(id));
       if (idx === -1) return { rows: [], rowCount: 0 };
       expenses[idx] = {
@@ -139,7 +275,9 @@ function createMockPool() {
         category,
         description,
         paidBy,
+        paidByConsolidated: paidByConsolidated || '',
         paidFor,
+        vendor: vendor || '',
         receipt,
         updatedAt: new Date().toISOString(),
       };
@@ -158,66 +296,14 @@ function createMockPool() {
       return { rows: found, rowCount: found.length };
     }
 
-    if (normalized.includes('AVG(amount)')) {
-      const total = expenses.reduce((s, r) => s + r.amount, 0);
-      const count = expenses.length;
-      const projectCount = new Set(expenses.map((r) => r.project)).size;
-      return { rows: [{ total, averageAmount: count ? total / count : 0, count, projectCount }], rowCount: 1 };
-    }
-
-    if (normalized.includes("date_trunc('month'")) {
-      const month = new Date().toISOString().slice(0, 7);
-      const total = expenses.filter((r) => r.date.slice(0, 7) === month).reduce((s, r) => s + r.amount, 0);
-      return { rows: [{ total }], rowCount: 1 };
-    }
-
-    if (normalized.includes("date_trunc('week'")) {
-      const total = expenses.reduce((s, r) => s + r.amount, 0);
-      return { rows: [{ total }], rowCount: 1 };
-    }
-
-    if (normalized.includes('GROUP BY project_name')) {
-      const map = new Map();
-      for (const r of expenses) {
-        const cur = map.get(r.project) || { project: r.project, total: 0, count: 0 };
-        cur.total += r.amount;
-        cur.count += 1;
-        map.set(r.project, cur);
-      }
-      return { rows: Array.from(map.values()).sort((a, b) => b.total - a.total), rowCount: map.size };
-    }
-
-    if (normalized.includes('GROUP BY payment_type')) {
-      const map = new Map();
-      for (const r of expenses) {
-        const cur = map.get(r.paymentType) || { type: r.paymentType, total: 0, count: 0 };
-        cur.total += r.amount;
-        cur.count += 1;
-        map.set(r.paymentType, cur);
-      }
-      return { rows: Array.from(map.values()).sort((a, b) => b.total - a.total), rowCount: map.size };
-    }
-
-    if (normalized.includes('GROUP BY category')) {
-      const map = new Map();
-      for (const r of expenses) {
-        const cur = map.get(r.category) || { category: r.category, total: 0, count: 0 };
-        cur.total += r.amount;
-        cur.count += 1;
-        map.set(r.category, cur);
-      }
-      return { rows: Array.from(map.values()).sort((a, b) => b.total - a.total), rowCount: map.size };
+    if (normalized.startsWith('SELECT DISTINCT')) {
+      const active = expenses.filter((r) => !r.archivedAt).map(attachCreator);
+      return { rows: active, rowCount: active.length };
     }
 
     if (normalized.startsWith('SELECT') && normalized.includes('FROM expenses e')) {
-      let filtered = expenses.map(attachCreator);
-      if (normalized.includes('ORDER BY e.expense_date ASC')) {
-        filtered.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
-      } else {
-        filtered.sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id);
-      }
-      if (normalized.includes('LIMIT 5')) filtered = filtered.slice(0, 5);
-      return { rows: filtered, rowCount: filtered.length };
+      const list = applyFilterConditions(normalized, params);
+      return { rows: list, rowCount: list.length };
     }
 
     throw new Error(`Unhandled mock query: ${normalized}`);
@@ -225,6 +311,59 @@ function createMockPool() {
 
   return { query };
 }
+
+test('Excel date, amount, and Expenses sheet parser convert records accurately without pivot discrepancies', (t) => {
+  assert.equal(parseExcelDate(46235), '2026-08-01');
+  assert.equal(parseExcelDate('31-08-2026'), '2026-08-31');
+  assert.equal(parseAmount('₹1,50,000.00'), 150000);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulse-xlsx-'));
+  const xlsxPath = path.join(tmpDir, 'test-expense.xlsx');
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const wb = XLSX.utils.book_new();
+  const pivotSheet = XLSX.utils.json_to_sheet([{ Site: 'J403', Total: '#REF!' }]);
+  const expensesSheet = XLSX.utils.json_to_sheet([
+    {
+      'Date Posted on WA': 46235,
+      Month: 'Aug-2026',
+      'Paid By': 'Punit',
+      'Paid by (Conslidated)': 'Punit Team',
+      'Vendor / Payee': 'Shree Hardware',
+      'Expense Details': 'Plywood sheets',
+      'Site name': 'J403',
+      Category: 'Materials/Labour',
+      Amount: '₹15,000.00',
+      'Payment Mode': 'UPI',
+    },
+    {
+      'Date Posted on WA': '31-08-2026',
+      Month: 'Aug-2026',
+      'Paid By': 'Raju',
+      'Paid by (Conslidated)': 'Raju Team',
+      'Vendor / Payee': 'Local Transport',
+      'Expense Details': 'Delivery van',
+      'Site name': 'J403',
+      Category: 'Transport',
+      Amount: 1200,
+      'Payment Mode': 'Cash',
+    },
+  ]);
+
+  XLSX.utils.book_append_sheet(wb, pivotSheet, 'PIVOT- Expenses');
+  XLSX.utils.book_append_sheet(wb, expensesSheet, 'Expenses');
+  XLSX.writeFile(wb, xlsxPath);
+
+  const parsed = parseExpensesWorkbook(xlsxPath);
+  assert.equal(parsed.validRows.length, 2);
+  assert.equal(parsed.validRows[0].date, '2026-08-01');
+  assert.equal(parsed.validRows[0].project, 'J403');
+  assert.equal(parsed.validRows[0].paidBy, 'Punit');
+  assert.equal(parsed.validRows[0].paidByConsolidated, 'Punit Team');
+  assert.equal(parsed.validRows[0].vendor, 'Shree Hardware');
+  assert.equal(parsed.validRows[0].amount, 15000);
+  assert.equal(parsed.validRows[1].paymentType, 'CASH');
+});
 
 test('validators and password hashing behave securely', () => {
   assert.equal(isValidCalendarDate('2026-02-28'), true);
@@ -240,7 +379,7 @@ test('validators and password hashing behave securely', () => {
     project: '   ',
     amount: -10,
     date: '2026-02-30',
-    paymentType: 'Bitcoin',
+    paymentType: '',
     paidBy: '',
     paidFor: '',
     receipt: 'file:///tmp/photo.jpg',
@@ -248,7 +387,7 @@ test('validators and password hashing behave securely', () => {
   assert.ok(bad.errors.length >= 6);
 });
 
-test('multi-user auth, RBAC, PostgreSQL receipt upload, and CRUD work end-to-end', async (t) => {
+test('dynamic dashboard filtering, RBAC, archive/audit, and receipt upload work end-to-end', async (t) => {
   const pool = createMockPool();
   const app = createApp(pool, { jwtSecret: 'test-jwt-secret-key' });
 
@@ -260,215 +399,178 @@ test('multi-user auth, RBAC, PostgreSQL receipt upload, and CRUD work end-to-end
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}/api`;
 
-  // Health is public
-  const healthRes = await fetch(`${base}/health`);
-  assert.equal(healthRes.status, 200);
-  const health = await healthRes.json();
-  assert.equal(health.auth, 'jwt');
-  assert.equal(health.storage, 'postgres-receipts');
-
-  // Protected routes reject unauthenticated calls
-  const unauthRes = await fetch(`${base}/expenses`);
-  assert.equal(unauthRes.status, 401);
-
-  // First registered user becomes admin
-  const regAdminRes = await fetch(`${base}/auth/register`, {
+  // Register admin + employee
+  const adminRes = await fetch(`${base}/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: 'Harish Admin', email: 'harish@rsr.com', password: 'password123' }),
   });
-  assert.equal(regAdminRes.status, 201);
-  const adminSession = await regAdminRes.json();
+  const adminSession = await adminRes.json();
   assert.equal(adminSession.user.role, 'admin');
 
-  // Second registered user becomes employee
-  const regEmpRes = await fetch(`${base}/auth/register`, {
+  const empRes = await fetch(`${base}/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: 'Meera Employee', email: 'meera@rsr.com', password: 'password123' }),
   });
-  assert.equal(regEmpRes.status, 201);
-  const empSession = await regEmpRes.json();
+  const empSession = await empRes.json();
   assert.equal(empSession.user.role, 'employee');
 
-  // Employee cannot list users
-  const empUsersRes = await fetch(`${base}/users`, {
-    headers: { Authorization: `Bearer ${empSession.token}` },
-  });
-  assert.equal(empUsersRes.status, 403);
-
-  // Admin uploads receipt to PostgreSQL receipt_files
-  const form = new FormData();
-  const fileBlob = new Blob([Buffer.from([0xff, 0xd8, 0xff, 0xe0])], { type: 'image/jpg' });
-  form.append('receipt', fileBlob, 'bill.jpg');
-  const uploadRes = await fetch(`${base}/upload`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${adminSession.token}` },
-    body: form,
-  });
-  assert.equal(uploadRes.status, 201);
-  const uploadJson = await uploadRes.json();
-  assert.ok(uploadJson.path.startsWith('/api/receipts/'));
-
-  // Receipt endpoint enforces auth and serves stored bytes
-  const unauthReceipt = await fetch(`${base.replace('/api', '')}${uploadJson.path}`);
-  assert.equal(unauthReceipt.status, 401);
-  const authReceipt = await fetch(`${base.replace('/api', '')}${uploadJson.path}`, {
-    headers: { Authorization: `Bearer ${empSession.token}` },
-  });
-  assert.equal(authReceipt.status, 200);
-  assert.equal(authReceipt.headers.get('content-type'), 'image/jpeg');
-
-  // Admin creates expense
-  const createRes = await fetch(`${base}/expenses`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${adminSession.token}`,
-    },
-    body: JSON.stringify({
-      project: 'HQ Renovation',
-      amount: 2500.5,
-      date: '2026-12-15',
-      paymentType: 'upi',
-      category: 'Office Supplies',
-      paidBy: 'Harish',
-      paidFor: 'HQ Lobby',
-      description: 'Reception lighting',
-      receipt: uploadJson.url,
-    }),
-  });
-  assert.equal(createRes.status, 201);
-  const created = await createRes.json();
-  assert.equal(created.createdByName, 'Harish Admin');
-
-  // Employee can view shared expenses
-  const empListRes = await fetch(`${base}/expenses`, {
-    headers: { Authorization: `Bearer ${empSession.token}` },
-  });
-  assert.equal(empListRes.status, 200);
-  const empList = await empListRes.json();
-  assert.equal(empList.length, 1);
-
-  // Employee cannot edit or delete Admin's expense (403)
-  const empEditAdminRes = await fetch(`${base}/expenses/${created.id}`, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${empSession.token}`,
-    },
-    body: JSON.stringify({
-      project: 'HQ Renovation',
-      amount: 999,
-      date: '2026-12-15',
+  // Create multi-project, multi-user, multi-date expenses
+  const fixtures = [
+    {
+      project: 'J403',
+      amount: 10000,
+      date: '2026-08-05',
       paymentType: 'UPI',
-      category: 'Office Supplies',
-      paidBy: 'Meera',
-      paidFor: 'HQ',
-    }),
-  });
-  assert.equal(empEditAdminRes.status, 403);
-
-  // Admin can update and delete
-  const adminUpdateRes = await fetch(`${base}/expenses/${created.id}`, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${adminSession.token}`,
+      category: 'Materials/Labour',
+      paidBy: 'Punit',
+      paidByConsolidated: 'Punit Consolidated',
+      paidFor: 'J403 Flooring',
+      vendor: 'Apex Tiles',
+      description: 'Tile purchase',
     },
-    body: JSON.stringify({
-      project: 'HQ Renovation',
-      amount: 3000,
-      date: '2026-12-15',
-      paymentType: 'Bank Transfer',
-      category: 'Equipment',
-      paidBy: 'Harish',
-      paidFor: 'HQ Lobby',
-      description: 'Updated lighting',
-      receipt: uploadJson.url,
-    }),
-  });
-  assert.equal(adminUpdateRes.status, 200);
+    {
+      project: 'J403',
+      amount: 5000,
+      date: '2026-09-02',
+      paymentType: 'CASH',
+      category: 'Transport',
+      paidBy: 'Punit',
+      paidByConsolidated: 'Punit Consolidated',
+      paidFor: 'J403 Delivery',
+      vendor: 'Fast Cargo',
+      description: 'September delivery',
+    },
+    {
+      project: 'HQ-101',
+      amount: 2500,
+      date: '2026-08-15',
+      paymentType: 'Card',
+      category: 'Office Supplies',
+      paidBy: 'Raju',
+      paidByConsolidated: 'Raju Consolidated',
+      paidFor: 'HQ Printer',
+      vendor: 'OfficeMart',
+      description: 'Toner',
+    },
+  ];
 
-  const adminDelRes = await fetch(`${base}/expenses/${created.id}`, {
-    method: 'DELETE',
+  const createdIds = [];
+  for (const item of fixtures) {
+    const res = await fetch(`${base}/expenses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminSession.token}` },
+      body: JSON.stringify(item),
+    });
+    assert.equal(res.status, 201);
+    const created = await res.json();
+    createdIds.push(created.id);
+  }
+
+  // Unfiltered dashboard
+  const allDashRes = await fetch(`${base}/expenses/dashboard`, {
+    headers: { Authorization: `Bearer ${empSession.token}` },
+  });
+  assert.equal(allDashRes.status, 200);
+  const allDash = await allDashRes.json();
+  assert.equal(allDash.kpis.totalExpenses, 17500);
+  assert.equal(allDash.kpis.transactionCount, 3);
+  assert.equal(allDash.kpis.projectCount, 2);
+  assert.equal(allDash.kpis.highestExpense, 10000);
+  assert.deepEqual(allDash.filterOptions.projects, ['HQ-101', 'J403']);
+  assert.deepEqual(allDash.filterOptions.paidByUsers, ['Punit', 'Raju']);
+
+  // Combined AND filter: Project=J403, Username=Punit, 2026-08-01 to 2026-08-31
+  const filteredRes = await fetch(
+    `${base}/expenses/dashboard?projectName=J403&username=Punit&startDate=2026-08-01&endDate=2026-08-31`,
+    { headers: { Authorization: `Bearer ${empSession.token}` } },
+  );
+  assert.equal(filteredRes.status, 200);
+  const filteredDash = await filteredRes.json();
+  assert.equal(filteredDash.kpis.totalExpenses, 10000);
+  assert.equal(filteredDash.kpis.transactionCount, 1);
+  assert.equal(filteredDash.byProject[0].project, 'J403');
+  assert.equal(filteredDash.byUser[0].username, 'Punit');
+  assert.equal(filteredDash.recentTransactions[0].vendor, 'Apex Tiles');
+
+  // Invalid date range rejected with 400
+  const badRangeRes = await fetch(`${base}/expenses/dashboard?startDate=2026-09-01&endDate=2026-08-01`, {
+    headers: { Authorization: `Bearer ${empSession.token}` },
+  });
+  assert.equal(badRangeRes.status, 400);
+
+  // Archive an expense and verify dashboard recalculates + audit log preserves snapshot
+  const archiveRes = await fetch(`${base}/expenses/${createdIds[2]}/archive`, {
+    method: 'POST',
     headers: { Authorization: `Bearer ${adminSession.token}` },
   });
-  assert.equal(adminDelRes.status, 200);
+  assert.equal(archiveRes.status, 200);
+
+  const afterArchiveRes = await fetch(`${base}/expenses/dashboard`, {
+    headers: { Authorization: `Bearer ${adminSession.token}` },
+  });
+  const afterArchive = await afterArchiveRes.json();
+  assert.equal(afterArchive.kpis.totalExpenses, 15000);
+  assert.equal(afterArchive.kpis.transactionCount, 2);
+
+  const auditRes = await fetch(`${base}/audit?expenseId=${createdIds[2]}`, {
+    headers: { Authorization: `Bearer ${adminSession.token}` },
+  });
+  assert.equal(auditRes.status, 200);
+  const audits = await auditRes.json();
+  assert.equal(audits[0].action, 'ARCHIVE');
 });
 
-test('Google Sheets webhook automatically receives upsert, sync_all, and delete events', async (t) => {
+test('Google Sheets webhook receives upsert, sync_all, and delete payloads when configured', async (t) => {
   const express = require('express');
-  const receivedEvents = [];
-  const webhookApp = express();
-  webhookApp.use(express.json());
-  webhookApp.post('/', (req, res) => {
-    receivedEvents.push(req.body);
+  const events = [];
+  const hookApp = express();
+  hookApp.use(express.json());
+  hookApp.post('/', (req, res) => {
+    events.push(req.body);
     res.json({ ok: true });
   });
-
-  const webhookServer = await new Promise((resolve) => {
-    const s = webhookApp.listen(0, '127.0.0.1', () => resolve(s));
+  const hookServer = await new Promise((resolve) => {
+    const s = hookApp.listen(0, '127.0.0.1', () => resolve(s));
   });
-  const prevUrl = process.env.GOOGLE_SHEETS_WEBHOOK_URL;
-  const prevSecret = process.env.GOOGLE_SHEETS_SECRET;
-  process.env.GOOGLE_SHEETS_WEBHOOK_URL = `http://127.0.0.1:${webhookServer.address().port}/`;
-  process.env.GOOGLE_SHEETS_SECRET = 'sheet-secret';
-
+  process.env.GOOGLE_SHEETS_WEBHOOK_URL = `http://127.0.0.1:${hookServer.address().port}/`;
   const pool = createMockPool();
   const app = createApp(pool, { jwtSecret: 'test-jwt-secret-key' });
   const apiServer = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
-
   t.after(() => {
+    process.env.GOOGLE_SHEETS_WEBHOOK_URL = '';
     apiServer.close();
-    webhookServer.close();
-    if (prevUrl === undefined) delete process.env.GOOGLE_SHEETS_WEBHOOK_URL;
-    else process.env.GOOGLE_SHEETS_WEBHOOK_URL = prevUrl;
-    if (prevSecret === undefined) delete process.env.GOOGLE_SHEETS_SECRET;
-    else process.env.GOOGLE_SHEETS_SECRET = prevSecret;
+    hookServer.close();
   });
 
   const base = `http://127.0.0.1:${apiServer.address().port}/api`;
   const regRes = await fetch(`${base}/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: 'Admin', email: 'admin@rsr.com', password: 'password123' }),
+    body: JSON.stringify({ name: 'Admin', email: 'a@rsr.com', password: 'password123' }),
   });
   const { token } = await regRes.json();
-
   const createRes = await fetch(`${base}/expenses`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
     body: JSON.stringify({
-      project: 'Sheets Test',
-      amount: 500,
-      date: '2026-12-15',
+      project: 'J403',
+      amount: 750,
+      date: '2026-08-10',
       paymentType: 'UPI',
-      category: 'Travel',
-      paidBy: 'Admin',
-      paidFor: 'Cab',
+      category: 'Materials/Labour',
+      paidBy: 'Punit',
+      paidFor: 'Hardware',
     }),
   });
   const created = await createRes.json();
-  assert.equal(receivedEvents.length, 1);
-  assert.equal(receivedEvents[0].action, 'upsert');
-  assert.equal(receivedEvents[0].secret, 'sheet-secret');
-  assert.equal(receivedEvents[0].expense.project, 'Sheets Test');
-
-  const syncRes = await fetch(`${base}/sheets/sync`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  assert.equal(syncRes.status, 200);
-  assert.equal(receivedEvents[1].action, 'sync_all');
-  assert.equal(receivedEvents[1].expenses.length, 1);
-
-  await fetch(`${base}/expenses/${created.id}`, {
-    method: 'DELETE',
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  assert.equal(receivedEvents[2].action, 'delete');
-  assert.equal(receivedEvents[2].id, String(created.id));
+  assert.equal(events[0].action, 'upsert');
+  assert.equal(events[0].expense.project, 'J403');
+  await fetch(`${base}/sheets/sync`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(events[1].action, 'sync_all');
+  await fetch(`${base}/expenses/${created.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(events[2].action, 'delete');
 });

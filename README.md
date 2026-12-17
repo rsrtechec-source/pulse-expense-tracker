@@ -14,15 +14,20 @@ PULSE is a business expense management mobile application built for **RSR Techno
   - **Automatic Google Sheets Mirror Sync**: Whenever an expense is added, edited, or deleted on any phone, the Express backend automatically pushes the change (`upsert` / `delete`) to your Google Sheet via Google Apps Script (`server/google-apps-script/Code.gs`). Admins can also run a full sync anytime from **Settings → Sync Google Sheets**.
   - **Auto-Sync on App Resume**: Returning to the app automatically refreshes expenses added by teammates.
 
-### 2. Financial Dashboard
-- Overall Expenses, Current Month, Current Week, Total Transactions, Total Projects, and Average Expense Amount.
-- Project-Wise Expenses with progress bars and `%` share of overall spending.
-- Payment Method Breakdown across all 7 methods (`Cash`, `UPI`, `Credit Card`, `Debit Card`, `Bank Transfer`, `Cheque`, `Other`).
-- Recent Transactions with tap-to-view details.
+### 2. Dynamic Financial Dashboard & Advanced Analytics
+- **Combined AND Filtering**: Filter simultaneously by **Project Name** (searchable dropdown), **Username** across **Paid By**, **Consolidated Paid By**, or **Created By** (searchable dropdown), **Start Date**, **End Date**, and **8 Quick Date Presets** (`Today`, `Last 7 Days`, `Last 30 Days`, `This Month`, `Last Month`, `This Quarter`, `This Year`, `All Time`) with **Apply Filter** and **Reset Filter**.
+- **6 Dynamic Financial KPI Cards**: Total Expenses (`₹1,50,000.00` formatting), Transactions, Average Expense, Projects, Users, and Highest Expense.
+- **Interactive Charts & Breakdowns**:
+  - **Project-Wise Expenses**: Interactive bar chart and breakdown list; tap any project bar/row to filter the dashboard to that project.
+  - **User-Wise Analysis**: Compare spending across **Paid By**, **Consolidated Paid By**, and **Created By** without mixing legacy payers with authenticated submitters; tap any user row to filter.
+  - **Date-Wise Expense Trend**: Auto / Daily / Weekly / Monthly trend chart that adapts to the selected date range.
+  - **Payment Type Analysis**: Interactive SVG donut chart (`react-native-svg`) showing real payment types (`UPI`, `CASH`, `Card`, `Bank Transfer`, `Cheque`, `Other`) with amounts, counts, and percentages.
+  - **Category-Wise Breakdown**: Category totals and transaction counts across workbook and operational categories.
+- **Filtered Transactions Table & Audit Safety**: Search, sort by date or amount, view receipt/details, **Archive** or permanently **Delete** records with confirmation and PostgreSQL audit trail (`expense_audit_logs`), and **Export Filtered CSV**.
 
-### 3. Add, Edit, Search, Filter & Export
-- Existing project quick-picks, `₹` validation, interactive calendar date picker, Payment Type & Category dropdowns, Paid By / Paid For, description, camera/gallery receipt capture & preview.
-- Search, **All Team / Added by Me** filter, Project / Category / Payment Type / Date Range filters, sorting (`Newest`, `Oldest`, `Highest`, `Lowest`), and **Download CSV Report**.
+### 3. Add, Edit, Search, Filter & Excel Workbook Import
+- Existing project quick-picks, `₹` validation, interactive calendar date picker, Payment Type & Category dropdowns, Paid By, Consolidated Paid By, Vendor / Payee, Paid For, description, camera/gallery receipt capture & preview.
+- **Excel Workbook Importer (`server/importExcel.js`)**: Imports the raw `Expenses` sheet (avoiding `PIVOT- Expenses` discrepancies/`#REF!` errors), parses Excel serial dates and INR currency amounts, and records `IMPORT_EXCEL` audit entries.
 
 ---
 
@@ -45,12 +50,15 @@ PULSE_Expense_Tracker_Antigravity/
 │   │   └── components/
 │   │       ├── AuthScreen.tsx           # Multi-user Sign In / Create Account screen
 │   │       ├── Common.tsx               # StatCard, Panel, EmptyState, Banners
+│   │       ├── DashboardCharts.tsx      # Project, User, Trend, Donut & Category charts
+│   │       ├── DashboardFiltersBar.tsx  # Collapsible combined AND filters + date presets
 │   │       ├── DatePickerModal.tsx      # Interactive calendar date picker
 │   │       ├── ExpenseCard.tsx          # Transaction card with RBAC actions
-│   │       ├── ExpenseDetailModal.tsx   # Full transaction & authenticated receipt viewer
+│   │       ├── ExpenseDetailModal.tsx   # Full transaction, Archive & receipt viewer
 │   │       ├── ExpenseFormModal.tsx     # Add / Edit expense form
 │   │       ├── PickerModal.tsx          # Dropdown option sheet
 │   │       ├── ProjectDetailModal.tsx   # Project summary & history modal
+│   │       ├── SearchablePickerModal.tsx # Debounced searchable dropdown modal
 │   │       └── SettingsView.tsx         # Auth account, Team RBAC, Sheets sync & CSV
 │   ├── tests/
 │   ├── app.json
@@ -59,12 +67,14 @@ PULSE_Expense_Tracker_Antigravity/
 ├── server/                              # Express REST API & PostgreSQL schema
 │   ├── google-apps-script/
 │   │   └── Code.gs                      # Apps Script Web App for Google Sheets sync
-│   ├── tests/api.test.js                # Auth, RBAC, upload & Google Sheets tests
+│   ├── tests/api.test.js                # Auth, RBAC, Excel parser, dashboard & Sheets tests
 │   ├── .env.example
 │   ├── Dockerfile
+│   ├── dashboardStats.js                # Server-side dashboard KPI & chart aggregations
+│   ├── importExcel.js                   # Excel Expenses sheet importer (npm run import-excel)
 │   ├── package.json
-│   ├── schema.sql                       # users, expenses, receipt_files tables
-│   ├── server.js                        # Express API + JWT + RBAC + PG receipts
+│   ├── schema.sql                       # users, expenses, receipt_files, expense_audit_logs
+│   ├── server.js                        # Express API + JWT + RBAC + /api/expenses/dashboard
 │   └── sheetsSync.js                    # Automatic Google Sheets webhook sync
 ├── docker-compose.yml
 └── README.md
@@ -99,10 +109,22 @@ CORS_ORIGIN=*
 ```
 Start the API (`npm install && npm start`). `schema.sql` automatically creates the `users`, `expenses`, and `receipt_files` tables. Verify `https://<your-api>/api/health` returns `{"ok":true,"database":"connected","storage":"postgres-receipts","auth":"jwt"}`.
 
-### 4. Connect the Mobile App / APK
+### 4. Import Historical Expenses from Excel (Optional)
+Place your Excel workbook (for example `expense tracker - RSS.xlsx`) inside `server/` or pass its path explicitly to import raw records from the `Expenses` sheet into PostgreSQL:
+```bash
+cd server
+npm run import-excel -- "path/to/expense tracker - RSS.xlsx"
+```
+
+### 5. Connect the Mobile App / APK
 1. Open **PULSE Expense Tracker** → **Settings** → **Storage Mode** → select **Multi-User Server**.
 2. Enter `https://<your-api>/api` under **Express API Endpoint** and tap **Save & Reconnect**.
 3. Sign in or create an account (the first user registered on a fresh database becomes **Admin**; later signups start as **Employee**).
+
+### Key Dashboard & Audit API Endpoints
+- `GET /api/expenses/dashboard?projectName=&username=&paidByGroup=&createdBy=&startDate=&endDate=&trendGranularity=&q=&sort=` — Server-side parameterized AND-filtered KPIs, project/user/payment/category summaries, date trend series, filter options, and filtered transactions.
+- `POST /api/expenses/:id/archive` — Archive an expense without losing audit history (`expense_audit_logs`).
+- `GET /api/audit` — View recent `CREATE`, `UPDATE`, `ARCHIVE`, `DELETE`, and `IMPORT_EXCEL` audit entries.
 
 ---
 

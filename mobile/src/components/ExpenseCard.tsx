@@ -56,9 +56,17 @@ export function ExpenseCard({
           <Text style={styles.peopleStrong}>{expense.paidFor}</Text>
         </Text>
 
+        {expense.vendor || expense.paidByConsolidated ? (
+          <Text style={styles.subMeta} numberOfLines={1}>
+            {expense.vendor ? `Vendor: ${expense.vendor}` : ''}
+            {expense.vendor && expense.paidByConsolidated ? '  ·  ' : ''}
+            {expense.paidByConsolidated ? `Group: ${expense.paidByConsolidated}` : ''}
+          </Text>
+        ) : null}
+
         {expense.createdByName ? (
           <Text style={styles.addedBy} numberOfLines={1}>
-            Added by {expense.createdByName}
+            Created by {expense.createdByName}
           </Text>
         ) : null}
 
@@ -149,6 +157,7 @@ const styles = StyleSheet.create({
   badgeText: { color: '#555B73', fontSize: 11, fontWeight: '700' },
   people: { color: '#6E748B', fontSize: 12, marginTop: 8 },
   peopleStrong: { color: '#393B54', fontWeight: '700' },
+  subMeta: { color: '#7D8398', fontSize: 11, marginTop: 3 },
   addedBy: { color: '#7D75CB', fontSize: 11, fontWeight: '700', marginTop: 3 },
   footer: {
     flexDirection: 'row',

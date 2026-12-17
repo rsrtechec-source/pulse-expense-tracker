@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { computeDashboardData, filterAndSortExpenses } from '../src/utils/calculations';
-import { formatMoney, getLocalDateString, isValidDateString } from '../src/constants';
+import {
+  formatDmyDate,
+  formatMoney,
+  formatMoneyExact,
+  getLocalDateString,
+  getQuickDateRange,
+  isValidDateString,
+} from '../src/constants';
 import type { Expense } from '../src/types';
 
 const SAMPLE_EXPENSES: Expense[] = [
@@ -51,29 +58,73 @@ test('constants date and money helpers behave accurately', () => {
   assert.equal(isValidDateString('2026-12-15'), true);
   assert.equal(isValidDateString('2026-02-30'), false);
   assert.equal(formatMoney(12500), '₹12,500');
+  assert.equal(formatMoneyExact(150000), '₹1,50,000.00');
+  assert.equal(formatDmyDate('2026-08-01'), '01-08-2026');
   assert.match(getLocalDateString(new Date(2026, 11, 15)), /^2026-12-15$/);
+
+  const ref = new Date(2026, 7, 15, 10, 0, 0); // Aug 15, 2026
+  assert.deepEqual(getQuickDateRange('This Month', ref), {
+    startDate: '2026-08-01',
+    endDate: '2026-08-31',
+  });
+  assert.deepEqual(getQuickDateRange('Last Month', ref), {
+    startDate: '2026-07-01',
+    endDate: '2026-07-31',
+  });
+  assert.deepEqual(getQuickDateRange('All Time', ref), {
+    startDate: '',
+    endDate: '',
+  });
 });
 
-test('computeDashboardData calculates accurate totals, averages, percentages, and breakdowns', () => {
+test('computeDashboardData calculates accurate totals, KPIs, and breakdowns', () => {
   const now = new Date(2026, 11, 15, 11, 0, 0); // Dec 15, 2026 (Tuesday)
-  const dash = computeDashboardData(SAMPLE_EXPENSES, now);
+  const dash = computeDashboardData(SAMPLE_EXPENSES, {}, now);
 
   assert.equal(dash.total, 5000);
   assert.equal(dash.count, 3);
   assert.equal(dash.projectCount, 2);
+  assert.equal(dash.userCount, 3);
+  assert.equal(dash.highestExpense, 3000);
   assert.equal(Math.round(dash.averageAmount * 100) / 100, 1666.67);
   assert.equal(dash.thisMonth, 2000);
-  assert.equal(dash.thisWeek, 2000);
+  assert.equal(dash.kpis.totalExpenses, 5000);
+  assert.equal(dash.kpis.highestExpense, 3000);
 
   assert.equal(dash.byProject[0].project, 'Cloud Migration');
   assert.equal(dash.byProject[0].percentage, 60);
   assert.equal(dash.byProject[1].project, 'Apollo Office');
   assert.equal(dash.byProject[1].percentage, 40);
 
-  assert.equal(dash.byPaymentType.length, 7);
+  assert.equal(dash.byPaymentType.length, 3);
   const upi = dash.byPaymentType.find((p) => p.type === 'UPI');
   assert.equal(upi?.total, 1200);
+  assert.equal(dash.byCategory.length, 3);
+  assert.ok(dash.dateTrend.points.length >= 2);
   assert.equal(dash.recent[0].id, 2);
+  assert.equal(dash.recentTransactions.length, 3);
+});
+
+test('computeDashboardData supports combined AND filters for project, username, and date range', () => {
+  const now = new Date(2026, 11, 15, 11, 0, 0);
+  const dash = computeDashboardData(
+    SAMPLE_EXPENSES,
+    {
+      projectName: 'Apollo Office',
+      username: 'Meera',
+      startDate: '2026-12-14',
+      endDate: '2026-12-15',
+    },
+    now,
+  );
+
+  assert.equal(dash.total, 800);
+  assert.equal(dash.count, 1);
+  assert.equal(dash.projectCount, 1);
+  assert.equal(dash.userCount, 1);
+  assert.equal(dash.highestExpense, 800);
+  assert.equal(dash.recentTransactions[0].id, 2);
+  assert.deepEqual(dash.filterOptions.projects, ['Apollo Office', 'Cloud Migration']);
 });
 
 test('filterAndSortExpenses filters by search, project, category, paymentType, date range, and sorts', () => {
