@@ -121,8 +121,8 @@ function parseExpensesWorkbook(filePath) {
     const rawDate = pickField(norm, ['Date Posted on WA', 'Expense Date', 'Date']);
     const date = parseExcelDate(rawDate);
     const amount = parseAmount(pickField(norm, ['Amount', 'Expense Amount']));
-    const project = String(pickField(norm, ['Site name', 'Project Name', 'Project']) || '').trim();
-    const paidBy = String(pickField(norm, ['Paid By', 'Username']) || '').trim();
+    const project = String(pickField(norm, ['Site name', 'Project Name', 'Project']) || '').trim() || 'Unassigned Site';
+    const paidBy = String(pickField(norm, ['Paid By', 'Username']) || '').trim() || 'Unassigned';
     const paidByConsolidated = String(
       pickField(norm, ['Paid by (Conslidated)', 'Paid by (Consolidated)', 'Consolidated Paid By']) || '',
     ).trim();
@@ -131,10 +131,10 @@ function parseExpensesWorkbook(filePath) {
     const category = String(pickField(norm, ['Category', 'Expense Category']) || 'Other').trim() || 'Other';
     const paymentType = normalizePaymentMode(pickField(norm, ['Payment Mode', 'Payment Type']));
 
-    if (!date || !Number.isFinite(amount) || amount <= 0 || !project || !paidBy) {
+    if (!date || !Number.isFinite(amount) || amount <= 0) {
       skippedRows.push({
         excelRow: idx + 2,
-        reason: 'Missing valid date, positive amount, site/project name, or Paid By',
+        reason: 'Missing valid date or positive amount',
       });
       return;
     }
