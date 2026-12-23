@@ -5,7 +5,9 @@ import {
   formatDmyDate,
   formatMoney,
   formatMoneyExact,
+  formatMonthLabel,
   getLocalDateString,
+  getMonthDateRange,
   getQuickDateRange,
   isValidDateString,
 } from '../src/constants';
@@ -22,6 +24,7 @@ const SAMPLE_EXPENSES: Expense[] = [
     description: 'Stationery bundle',
     paidBy: 'Aarav',
     paidFor: 'Admin Team',
+    vendor: 'Staples',
     createdById: 10,
     createdByName: 'Aarav',
     receipt: 'http://localhost:4000/uploads/r1.jpg',
@@ -36,6 +39,7 @@ const SAMPLE_EXPENSES: Expense[] = [
     description: 'Team lunch',
     paidBy: 'Meera',
     paidFor: 'Apollo Team',
+    vendor: 'Tiffin Hub',
     createdById: 20,
     createdByName: 'Meera',
     receipt: null,
@@ -75,6 +79,11 @@ test('constants date and money helpers behave accurately', () => {
     startDate: '',
     endDate: '',
   });
+  assert.equal(formatMonthLabel('2026-08'), 'August-2026');
+  assert.deepEqual(getMonthDateRange('2026-08'), {
+    startDate: '2026-08-01',
+    endDate: '2026-08-31',
+  });
 });
 
 test('computeDashboardData calculates accurate totals, KPIs, and breakdowns', () => {
@@ -112,6 +121,9 @@ test('computeDashboardData supports combined AND filters for project, username, 
     {
       projectName: 'Apollo Office',
       username: 'Meera',
+      category: 'Food',
+      paymentType: 'Cash',
+      vendor: 'Tiffin Hub',
       startDate: '2026-12-14',
       endDate: '2026-12-15',
     },
@@ -125,6 +137,8 @@ test('computeDashboardData supports combined AND filters for project, username, 
   assert.equal(dash.highestExpense, 800);
   assert.equal(dash.recentTransactions[0].id, 2);
   assert.deepEqual(dash.filterOptions.projects, ['Apollo Office', 'Cloud Migration']);
+  assert.deepEqual(dash.filterOptions.vendors, ['Staples', 'Tiffin Hub']);
+  assert.deepEqual(dash.filterOptions.months, ['2026-12', '2026-11']);
 });
 
 test('filterAndSortExpenses filters by search, project, category, paymentType, date range, and sorts', () => {

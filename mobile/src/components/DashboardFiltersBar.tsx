@@ -5,6 +5,8 @@ import {
   QUICK_DATE_PRESETS,
   type QuickDatePreset,
   formatDmyDate,
+  formatMonthLabel,
+  getMonthDateRange,
   getQuickDateRange,
 } from '../constants';
 import type { DashboardData, UserFilterScope } from '../types';
@@ -15,6 +17,10 @@ export type DashboardDraftFilters = {
   projectName: string;
   userScope: UserFilterScope;
   username: string; // Stores Paid By / Consolidated name / Created By user ID depending on userScope
+  category: string;
+  paymentType: string;
+  vendor: string;
+  month: string; // YYYY-MM or 'All Months'
   startDate: string;
   endDate: string;
 };
@@ -23,6 +29,10 @@ export const DEFAULT_DASHBOARD_FILTERS: DashboardDraftFilters = {
   projectName: 'All Projects',
   userScope: 'paidBy',
   username: 'All Users',
+  category: 'All Categories',
+  paymentType: 'All Payment Modes',
+  vendor: 'All Vendors',
+  month: 'All Months',
   startDate: '',
   endDate: '',
 };
@@ -47,12 +57,19 @@ export function DashboardFiltersBar({
   const [expanded, setExpanded] = useState(true);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [userPickerOpen, setUserPickerOpen] = useState(false);
+  const [categoryPickerOpen, setCategoryPickerOpen] = useState(false);
+  const [paymentPickerOpen, setPaymentPickerOpen] = useState(false);
+  const [vendorPickerOpen, setVendorPickerOpen] = useState(false);
+  const [monthPickerOpen, setMonthPickerOpen] = useState(false);
   const [datePickerTarget, setDatePickerTarget] = useState<'start' | 'end' | null>(null);
 
   const activeFilterCount = useMemo(() => {
     let count = 0;
     if (applied.projectName !== 'All Projects') count += 1;
     if (applied.username !== 'All Users') count += 1;
+    if (applied.category !== 'All Categories') count += 1;
+    if (applied.paymentType !== 'All Payment Modes') count += 1;
+    if (applied.vendor !== 'All Vendors') count += 1;
     if (applied.startDate || applied.endDate) count += 1;
     return count;
   }, [applied]);
@@ -63,6 +80,42 @@ export function DashboardFiltersBar({
       ...filterOptions.projects.map((p) => ({ label: p, value: p })),
     ],
     [filterOptions.projects],
+  );
+
+  const categoryOptions: SearchableOption[] = useMemo(
+    () => [
+      { label: 'All Categories', value: 'All Categories' },
+      ...(filterOptions.categories || []).map((c) => ({ label: c, value: c })),
+    ],
+    [filterOptions.categories],
+  );
+
+  const paymentOptions: SearchableOption[] = useMemo(
+    () => [
+      { label: 'All Payment Modes', value: 'All Payment Modes' },
+      ...(filterOptions.paymentTypes || []).map((m) => ({ label: m, value: m })),
+    ],
+    [filterOptions.paymentTypes],
+  );
+
+  const vendorOptions: SearchableOption[] = useMemo(
+    () => [
+      { label: 'All Vendors', value: 'All Vendors' },
+      ...(filterOptions.vendors || []).map((v) => ({ label: v, value: v })),
+    ],
+    [filterOptions.vendors],
+  );
+
+  const monthOptions: SearchableOption[] = useMemo(
+    () => [
+      { label: 'All Months', value: 'All Months' },
+      ...(filterOptions.months || []).map((m) => ({
+        label: formatMonthLabel(m),
+        value: m,
+        subtitle: m,
+      })),
+    ],
+    [filterOptions.months],
   );
 
   const userOptions: SearchableOption[] = useMemo(() => {
@@ -108,6 +161,21 @@ export function DashboardFiltersBar({
     const range = getQuickDateRange(preset);
     onDraftChange({
       ...draft,
+      month: 'All Months',
+      startDate: range.startDate,
+      endDate: range.endDate,
+    });
+  };
+
+  const handleMonthSelect = (monthKey: string) => {
+    if (monthKey === 'All Months') {
+      onDraftChange({ ...draft, month: 'All Months', startDate: '', endDate: '' });
+      return;
+    }
+    const range = getMonthDateRange(monthKey);
+    onDraftChange({
+      ...draft,
+      month: monthKey,
       startDate: range.startDate,
       endDate: range.endDate,
     });
@@ -119,13 +187,13 @@ export function DashboardFiltersBar({
         Alert.alert('Invalid date range', 'Start date must not be later than end date.');
         return;
       }
-      onDraftChange({ ...draft, startDate: selected });
+      onDraftChange({ ...draft, month: 'All Months', startDate: selected });
     } else if (datePickerTarget === 'end') {
       if (selected && draft.startDate && selected < draft.startDate) {
         Alert.alert('Invalid date range', 'End date must not be earlier than start date.');
         return;
       }
-      onDraftChange({ ...draft, endDate: selected });
+      onDraftChange({ ...draft, month: 'All Months', endDate: selected });
     }
   };
 
@@ -213,6 +281,52 @@ export function DashboardFiltersBar({
           </View>
 
           <View style={styles.dateRow}>
+            <View style={{ flex: 1, marginBottom: 12 }}>
+              <Text style={styles.label}>CATEGORY</Text>
+              <Pressable onPress={() => setCategoryPickerOpen(true)} style={styles.selectBox}>
+                <Ionicons name="pricetag-outline" size={16} color="#5145C8" />
+                <Text style={styles.selectText} numberOfLines={1}>
+                  {draft.category}
+                </Text>
+                <Ionicons name="chevron-down" size={16} color="#747B90" />
+              </Pressable>
+            </View>
+            <View style={{ flex: 1, marginBottom: 12 }}>
+              <Text style={styles.label}>PAYMENT MODE</Text>
+              <Pressable onPress={() => setPaymentPickerOpen(true)} style={styles.selectBox}>
+                <Ionicons name="card-outline" size={16} color="#5145C8" />
+                <Text style={styles.selectText} numberOfLines={1}>
+                  {draft.paymentType}
+                </Text>
+                <Ionicons name="chevron-down" size={16} color="#747B90" />
+              </Pressable>
+            </View>
+          </View>
+
+          <View style={styles.dateRow}>
+            <View style={{ flex: 1, marginBottom: 12 }}>
+              <Text style={styles.label}>VENDOR / PAYEE</Text>
+              <Pressable onPress={() => setVendorPickerOpen(true)} style={styles.selectBox}>
+                <Ionicons name="storefront-outline" size={16} color="#5145C8" />
+                <Text style={styles.selectText} numberOfLines={1}>
+                  {draft.vendor}
+                </Text>
+                <Ionicons name="chevron-down" size={16} color="#747B90" />
+              </Pressable>
+            </View>
+            <View style={{ flex: 1, marginBottom: 12 }}>
+              <Text style={styles.label}>MONTH</Text>
+              <Pressable onPress={() => setMonthPickerOpen(true)} style={styles.selectBox}>
+                <Ionicons name="calendar-number-outline" size={16} color="#5145C8" />
+                <Text style={styles.selectText} numberOfLines={1}>
+                  {draft.month === 'All Months' ? 'All Months' : formatMonthLabel(draft.month)}
+                </Text>
+                <Ionicons name="chevron-down" size={16} color="#747B90" />
+              </Pressable>
+            </View>
+          </View>
+
+          <View style={styles.dateRow}>
             <View style={{ flex: 1 }}>
               <Text style={styles.label}>START DATE</Text>
               <Pressable onPress={() => setDatePickerTarget('start')} style={styles.selectBox}>
@@ -292,6 +406,46 @@ export function DashboardFiltersBar({
         value={draft.username}
         onSelect={(username) => onDraftChange({ ...draft, username })}
         onClose={() => setUserPickerOpen(false)}
+      />
+
+      <SearchablePickerModal
+        visible={categoryPickerOpen}
+        title="Select Expense Category"
+        placeholder="Search categories..."
+        options={categoryOptions}
+        value={draft.category}
+        onSelect={(category) => onDraftChange({ ...draft, category })}
+        onClose={() => setCategoryPickerOpen(false)}
+      />
+
+      <SearchablePickerModal
+        visible={paymentPickerOpen}
+        title="Select Payment Mode"
+        placeholder="Search payment modes..."
+        options={paymentOptions}
+        value={draft.paymentType}
+        onSelect={(paymentType) => onDraftChange({ ...draft, paymentType })}
+        onClose={() => setPaymentPickerOpen(false)}
+      />
+
+      <SearchablePickerModal
+        visible={vendorPickerOpen}
+        title="Select Vendor / Payee"
+        placeholder="Search vendor / payee..."
+        options={vendorOptions}
+        value={draft.vendor}
+        onSelect={(vendor) => onDraftChange({ ...draft, vendor })}
+        onClose={() => setVendorPickerOpen(false)}
+      />
+
+      <SearchablePickerModal
+        visible={monthPickerOpen}
+        title="Select Expense Month"
+        placeholder="Search month..."
+        options={monthOptions}
+        value={draft.month}
+        onSelect={handleMonthSelect}
+        onClose={() => setMonthPickerOpen(false)}
       />
 
       <DatePickerModal

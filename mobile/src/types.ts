@@ -49,11 +49,24 @@ export type DashboardFilterQuery = {
   username?: string;
   paidByGroup?: string;
   createdBy?: string;
+  category?: string;
+  paymentType?: string;
+  vendor?: string;
   startDate?: string;
   endDate?: string;
   q?: string;
   sort?: SortOrder;
   trendGranularity?: TrendGranularity;
+};
+
+export type ReceiptScanResult = {
+  amount: number | null;
+  date: string | null;
+  vendor: string | null;
+  paymentType: string | null;
+  confidence: 'high' | 'medium' | 'low' | 'none';
+  source?: string;
+  message?: string | null;
 };
 
 export type ProjectSummary = {
@@ -117,8 +130,10 @@ export type DashboardData = {
     paidByUsers: string[];
     consolidatedUsers: string[];
     createdByUsers: Array<{ id: string | number; name: string }>;
+    vendors: string[];
     categories: string[];
     paymentTypes: string[];
+    months: string[];
   };
   byProject: ProjectSummary[];
   byUser: UserSummary[];

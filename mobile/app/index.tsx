@@ -91,6 +91,9 @@ function buildDashboardQuery(
     else if (filters.userScope === 'createdBy') query.createdBy = filters.username;
     else query.username = filters.username;
   }
+  if (filters.category !== 'All Categories') query.category = filters.category;
+  if (filters.paymentType !== 'All Payment Modes') query.paymentType = filters.paymentType;
+  if (filters.vendor !== 'All Vendors') query.vendor = filters.vendor;
   if (filters.startDate) query.startDate = filters.startDate;
   if (filters.endDate) query.endDate = filters.endDate;
   if (txSearch.trim()) query.q = txSearch.trim();

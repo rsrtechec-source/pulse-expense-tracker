@@ -88,6 +88,8 @@ export function ExpenseFormModal({
   const [receiptLocal, setReceiptLocal] = useState<ImagePicker.ImagePickerAsset | null>(null);
   const [saving, setSaving] = useState(false);
   const [uploadingReceipt, setUploadingReceipt] = useState(false);
+  const [scanningReceipt, setScanningReceipt] = useState(false);
+  const [scanNote, setScanNote] = useState<{ tone: 'success' | 'info'; text: string } | null>(null);
   const [dateModalOpen, setDateModalOpen] = useState(false);
   const [picker, setPicker] = useState<{
     title: string;
@@ -132,6 +134,8 @@ export function ExpenseFormModal({
     setErrors({});
     setSaving(false);
     setUploadingReceipt(false);
+    setScanningReceipt(false);
+    setScanNote(null);
     submitLockRef.current = false;
   }, [visible, editing, defaultProject, defaultPaidBy]);
 
@@ -139,6 +143,51 @@ export function ExpenseFormModal({
     setForm((cur) => ({ ...cur, [key]: value }));
     if (key in errors) {
       setErrors((cur) => ({ ...cur, [key]: undefined }));
+    }
+  };
+
+  const scanReceiptAsset = async (asset: ImagePicker.ImagePickerAsset) => {
+    setScanningReceipt(true);
+    setScanNote(null);
+    try {
+      const result = await api.scanReceipt(
+        asset.uri,
+        asset.fileName || `receipt-${Date.now()}.jpg`,
+        asset.mimeType || 'image/jpeg',
+      );
+      if (result.amount && result.amount > 0) {
+        const nextAmount = String(result.amount);
+        setForm((cur) => ({
+          ...cur,
+          amount: nextAmount,
+          date: !cur.date && result.date ? result.date : result.date && !editing ? result.date : cur.date,
+          vendor: !cur.vendor.trim() && result.vendor ? result.vendor : cur.vendor,
+          paymentType:
+            result.paymentType && PAYMENT_TYPES.includes(result.paymentType) ? result.paymentType : cur.paymentType,
+        }));
+        setErrors((cur) => ({ ...cur, amount: undefined }));
+        const extras: string[] = [`₹${result.amount.toLocaleString('en-IN')}`];
+        if (result.vendor) extras.push(result.vendor);
+        if (result.date) extras.push(result.date);
+        setScanNote({
+          tone: 'success',
+          text: `Detected ${extras.join(' · ')} (${result.confidence} match). Verify before saving.`,
+        });
+      } else {
+        setScanNote({
+          tone: 'info',
+          text:
+            result.message ||
+            'Could not auto-detect an amount from this receipt image. Please enter the amount manually.',
+        });
+      }
+    } catch {
+      setScanNote({
+        tone: 'info',
+        text: 'Receipt auto-scan unavailable right now. Please enter the amount manually.',
+      });
+    } finally {
+      setScanningReceipt(false);
     }
   };
 
@@ -174,6 +223,7 @@ export function ExpenseFormModal({
 
       setReceiptLocal(asset);
       setErrors((cur) => ({ ...cur, receipt: undefined }));
+      void scanReceiptAsset(asset);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to select receipt image.';
       Alert.alert('Receipt selection failed', msg);
@@ -460,20 +510,50 @@ export function ExpenseFormModal({
               {receiptPreviewSource ? (
                 <View style={styles.previewWrap}>
                   <Image source={receiptPreviewSource} style={styles.previewImg} />
+                  {scanningReceipt ? (
+                    <View style={styles.scanBannerInfo}>
+                      <ActivityIndicator size="small" color="#5145C8" />
+                      <Text style={styles.scanTextInfo}>Reading amount from receipt...</Text>
+                    </View>
+                  ) : scanNote ? (
+                    <View style={scanNote.tone === 'success' ? styles.scanBannerOk : styles.scanBannerInfo}>
+                      <Ionicons
+                        name={scanNote.tone === 'success' ? 'sparkles' : 'information-circle-outline'}
+                        size={15}
+                        color={scanNote.tone === 'success' ? '#14805C' : '#5145C8'}
+                      />
+                      <Text style={scanNote.tone === 'success' ? styles.scanTextOk : styles.scanTextInfo}>
+                        {scanNote.text}
+                      </Text>
+                    </View>
+                  ) : null}
                   <View style={styles.previewFooter}>
                     <Text style={styles.previewBadge}>
                       {receiptLocal ? 'Ready to upload on save' : 'Uploaded receipt'}
                     </Text>
-                    <Pressable
-                      onPress={() => {
-                        setReceiptLocal(null);
-                        setField('receipt', '');
-                      }}
-                      style={styles.removeBtn}
-                    >
-                      <Ionicons name="trash-outline" size={15} color="#C81E1E" />
-                      <Text style={styles.removeText}>Remove</Text>
-                    </Pressable>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                      {receiptLocal ? (
+                        <Pressable
+                          disabled={scanningReceipt}
+                          onPress={() => void scanReceiptAsset(receiptLocal)}
+                          style={styles.rescanBtn}
+                        >
+                          <Ionicons name="scan-outline" size={15} color="#5145C8" />
+                          <Text style={styles.rescanText}>Re-scan ₹</Text>
+                        </Pressable>
+                      ) : null}
+                      <Pressable
+                        onPress={() => {
+                          setReceiptLocal(null);
+                          setScanNote(null);
+                          setField('receipt', '');
+                        }}
+                        style={styles.removeBtn}
+                      >
+                        <Ionicons name="trash-outline" size={15} color="#C81E1E" />
+                        <Text style={styles.removeText}>Remove</Text>
+                      </Pressable>
+                    </View>
                   </View>
                 </View>
               ) : (
@@ -631,6 +711,34 @@ const styles = StyleSheet.create({
     borderTopColor: '#F2F3F8',
   },
   previewBadge: { color: '#14805C', fontSize: 12, fontWeight: '700' },
+  rescanBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingVertical: 3 },
+  rescanText: { color: '#5145C8', fontSize: 12, fontWeight: '800' },
+  scanBannerOk: {
+    marginTop: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: '#ECFDF5',
+    borderWidth: 1,
+    borderColor: '#A7F3D0',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  scanTextOk: { flex: 1, color: '#065F46', fontSize: 11, fontWeight: '700', lineHeight: 16 },
+  scanBannerInfo: {
+    marginTop: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: '#F2F0FF',
+    borderWidth: 1,
+    borderColor: '#DDD6FE',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  scanTextInfo: { flex: 1, color: '#4338CA', fontSize: 11, fontWeight: '700', lineHeight: 16 },
   removeBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingVertical: 3 },
   removeText: { color: '#C81E1E', fontSize: 12, fontWeight: '800' },
   saveBtn: {

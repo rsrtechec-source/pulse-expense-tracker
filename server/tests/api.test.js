@@ -17,6 +17,7 @@ const {
   verifyPassword,
 } = require('../server');
 const { parseExcelDate, parseAmount, parseExpensesWorkbook } = require('../importExcel');
+const { parseReceiptText } = require('../receiptOcr');
 
 function createMockPool() {
   let nextUserId = 1;
@@ -64,6 +65,9 @@ function createMockPool() {
 
     const paymentType = extractParam(/e\.payment_type = \$(\d+)/);
     if (paymentType !== undefined) list = list.filter((r) => r.paymentType === paymentType);
+
+    const vendor = extractParam(/e\.vendor = \$(\d+)/);
+    if (vendor !== undefined) list = list.filter((r) => r.vendor === vendor);
 
     const startDate = extractParam(/e\.expense_date >= \$(\d+)::date/);
     if (startDate !== undefined) list = list.filter((r) => r.date >= startDate);
@@ -480,6 +484,18 @@ test('dynamic dashboard filtering, RBAC, archive/audit, and receipt upload work 
   assert.equal(allDash.kpis.highestExpense, 10000);
   assert.deepEqual(allDash.filterOptions.projects, ['HQ-101', 'J403']);
   assert.deepEqual(allDash.filterOptions.paidByUsers, ['Punit', 'Raju']);
+  assert.deepEqual(allDash.filterOptions.vendors, ['Apex Tiles', 'Fast Cargo', 'OfficeMart']);
+  assert.deepEqual(allDash.filterOptions.months, ['2026-09', '2026-08']);
+
+  // Combined AND filter: Vendor + Category + PaymentType
+  const vendorRes = await fetch(
+    `${base}/expenses/dashboard?vendor=Fast%20Cargo&category=Transport&paymentType=CASH`,
+    { headers: { Authorization: `Bearer ${empSession.token}` } },
+  );
+  assert.equal(vendorRes.status, 200);
+  const vendorDash = await vendorRes.json();
+  assert.equal(vendorDash.kpis.totalExpenses, 5000);
+  assert.equal(vendorDash.kpis.transactionCount, 1);
 
   // Combined AND filter: Project=J403, Username=Punit, 2026-08-01 to 2026-08-31
   const filteredRes = await fetch(
@@ -577,4 +593,62 @@ test('Google Sheets webhook receives upsert, sync_all, and delete payloads when 
   assert.equal(events[1].action, 'sync_all');
   await fetch(`${base}/expenses/${created.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
   assert.equal(events[2].action, 'delete');
+});
+
+test('receipt OCR parser extracts INR totals, dates, vendors, payment types, and scan endpoint works', async (t) => {
+  const billSample = `
+    SRI LAKSHMI HARDWARE
+    GSTIN: 29ABCDE1234F1Z5
+    Date: 18-08-2026
+    Cement Bags 10 x 400.00 = 4000.00
+    Sub Total: Rs. 4,000.00
+    CGST 9%: 360.00
+    SGST 9%: 360.00
+    Grand Total: ₹4,720.00
+    Paid via UPI Ref 9876543210
+  `;
+  const parsed = parseReceiptText(billSample);
+  assert.equal(parsed.amount, 4720);
+  assert.equal(parsed.date, '2026-08-18');
+  assert.equal(parsed.vendor, 'SRI LAKSHMI HARDWARE');
+  assert.equal(parsed.paymentType, 'UPI');
+  assert.equal(parsed.confidence, 'high');
+
+  const pool = createMockPool();
+  const app = createApp(pool, {
+    jwtSecret: 'test-jwt-secret-key',
+    extractReceiptDetails: async () => ({
+      amount: 4720,
+      date: '2026-08-18',
+      vendor: 'SRI LAKSHMI HARDWARE',
+      paymentType: 'UPI',
+      confidence: 'high',
+      source: 'mock-ocr',
+    }),
+  });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  t.after(() => server.close());
+
+  const base = `http://127.0.0.1:${server.address().port}/api`;
+  const regRes = await fetch(`${base}/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Scanner Admin', email: 'scan@rsr.com', password: 'password123' }),
+  });
+  const { token } = await regRes.json();
+
+  const form = new FormData();
+  form.append('receipt', new Blob([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])], { type: 'image/jpeg' }), 'bill.jpg');
+  const scanRes = await fetch(`${base}/receipts/scan`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body: form,
+  });
+  assert.equal(scanRes.status, 200);
+  const scanData = await scanRes.json();
+  assert.equal(scanData.amount, 4720);
+  assert.equal(scanData.vendor, 'SRI LAKSHMI HARDWARE');
+  assert.equal(scanData.paymentType, 'UPI');
 });

@@ -8,6 +8,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const { Pool } = require('pg');
 const { aggregateDashboard } = require('./dashboardStats');
+const { extractReceiptDetails } = require('./receiptOcr');
 const {
   getSheetsStatus,
   syncExpenseUpsert,
@@ -273,6 +274,7 @@ function buildExpenseFilterWhere(query = {}) {
   const endDate = query.endDate !== undefined ? query.endDate : query.to;
   const category = query.category;
   const paymentType = query.paymentType;
+  const vendor = query.vendor;
   const q = query.q;
   const includeArchived = String(query.includeArchived || '').toLowerCase() === 'true';
 
@@ -318,6 +320,9 @@ function buildExpenseFilterWhere(query = {}) {
   }
   if (!isSentinelAll(paymentType, 'All Payment Types')) {
     add(String(paymentType).trim(), 'e.payment_type = ?');
+  }
+  if (!isSentinelAll(vendor, 'All Vendors')) {
+    add(String(vendor).trim(), 'e.vendor = ?');
   }
   if (cleanStart) {
     add(cleanStart, 'e.expense_date >= ?::date');
@@ -367,6 +372,7 @@ function createApp(pool, options = {}) {
     .split(',')
     .map((value) => value.trim())
     .filter(Boolean);
+  const receiptScanner = options.extractReceiptDetails || extractReceiptDetails;
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -635,8 +641,10 @@ function createApp(pool, options = {}) {
              e.project_name AS project,
              e.paid_by AS "paidBy",
              e.paid_by_consolidated AS "paidByConsolidated",
+             e.vendor,
              e.category,
              e.payment_type AS "paymentType",
+             TO_CHAR(e.expense_date, 'YYYY-MM') AS month,
              e.created_by AS "createdById",
              u.name AS "createdByName"
            FROM expenses e
@@ -648,16 +656,21 @@ function createApp(pool, options = {}) {
       const projectSet = new Set();
       const paidBySet = new Set();
       const consolidatedSet = new Set();
+      const vendorSet = new Set();
       const categorySet = new Set();
       const paymentTypeSet = new Set();
+      const monthSet = new Set();
       const createdByMap = new Map();
 
       for (const opt of optionsRes.rows) {
         if (opt.project) projectSet.add(opt.project);
         if (opt.paidBy) paidBySet.add(opt.paidBy);
         if (opt.paidByConsolidated) consolidatedSet.add(opt.paidByConsolidated);
+        if (opt.vendor) vendorSet.add(opt.vendor);
         if (opt.category) categorySet.add(opt.category);
         if (opt.paymentType) paymentTypeSet.add(opt.paymentType);
+        const mKey = opt.month || (opt.date ? String(opt.date).slice(0, 7) : '');
+        if (/^\d{4}-\d{2}$/.test(mKey)) monthSet.add(mKey);
         if (opt.createdById && opt.createdByName) {
           createdByMap.set(String(opt.createdById), {
             id: opt.createdById,
@@ -671,8 +684,10 @@ function createApp(pool, options = {}) {
         paidByUsers: Array.from(paidBySet).sort((a, b) => a.localeCompare(b)),
         consolidatedUsers: Array.from(consolidatedSet).sort((a, b) => a.localeCompare(b)),
         createdByUsers: Array.from(createdByMap.values()).sort((a, b) => a.name.localeCompare(b.name)),
+        vendors: Array.from(vendorSet).sort((a, b) => a.localeCompare(b)),
         categories: Array.from(categorySet).sort((a, b) => a.localeCompare(b)),
         paymentTypes: Array.from(paymentTypeSet).sort((a, b) => a.localeCompare(b)),
+        months: Array.from(monthSet).sort((a, b) => b.localeCompare(a)),
       };
 
       const payload = aggregateDashboard(filteredRes.rows, filterOptions, {
@@ -771,6 +786,34 @@ function createApp(pool, options = {}) {
         });
       } catch (dbErr) {
         next(dbErr);
+      }
+    });
+  });
+
+  app.post('/api/receipts/scan', requireAuth, (req, res, next) => {
+    upload.single('receipt')(req, res, async (error) => {
+      if (error) {
+        if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
+          return res.status(400).json({ error: 'Receipt image exceeds 8 MB maximum size.' });
+        }
+        return res.status(error.status || 400).json({ error: error.message });
+      }
+      if (!req.file) return res.status(400).json({ error: 'Please select a receipt image to scan.' });
+
+      try {
+        const mimeType = req.file.mimetype === 'image/jpg' ? 'image/jpeg' : req.file.mimetype;
+        const extracted = await receiptScanner(req.file.buffer, mimeType, req.file.originalname);
+        res.json({
+          amount: extracted.amount ?? null,
+          date: extracted.date ?? null,
+          vendor: extracted.vendor ?? null,
+          paymentType: extracted.paymentType ?? null,
+          confidence: extracted.confidence || 'none',
+          source: extracted.source || 'ocr',
+          message: extracted.message || null,
+        });
+      } catch (scanErr) {
+        next(scanErr);
       }
     });
   });

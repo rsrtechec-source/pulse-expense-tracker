@@ -123,6 +123,39 @@ export function formatDmyDate(dateStr: string): string {
   return `${d}-${m}-${y}`;
 }
 
+const MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+
+export function formatMonthLabel(monthKey: string): string {
+  const m = String(monthKey || '').match(/^(\d{4})-(\d{2})$/);
+  if (!m) return monthKey || 'All Months';
+  const idx = Number(m[2]) - 1;
+  return idx >= 0 && idx < 12 ? `${MONTH_NAMES[idx]}-${m[1]}` : monthKey;
+}
+
+export function getMonthDateRange(monthKey: string): { startDate: string; endDate: string } {
+  const m = String(monthKey || '').match(/^(\d{4})-(\d{2})$/);
+  if (!m) return { startDate: '', endDate: '' };
+  const year = Number(m[1]);
+  const monthIdx = Number(m[2]) - 1;
+  if (monthIdx < 0 || monthIdx > 11) return { startDate: '', endDate: '' };
+  const start = new Date(year, monthIdx, 1);
+  const end = new Date(year, monthIdx + 1, 0);
+  return { startDate: getLocalDateString(start), endDate: getLocalDateString(end) };
+}
+
 export function getStartOfWeekDateString(now: Date = new Date()): string {
   const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const mondayOffset = (start.getDay() + 6) % 7;

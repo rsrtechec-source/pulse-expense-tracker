@@ -100,15 +100,18 @@ function ensureFilterDashboard_(ss, forceRebuild) {
   var prevProject = existing ? String(sheet.getRange('B3').getValue() || 'All Projects') : 'All Projects';
   var prevUser = existing ? String(sheet.getRange('B4').getValue() || 'All Users') : 'All Users';
   var prevGroup = existing ? String(sheet.getRange('B5').getValue() || 'All Groups') : 'All Groups';
-  var prevStart = existing ? sheet.getRange('B6').getValue() : '';
-  var prevEnd = existing ? sheet.getRange('B7').getValue() : '';
+  var prevCat = existing ? String(sheet.getRange('B6').getValue() || 'All Categories') : 'All Categories';
+  var prevPay = existing ? String(sheet.getRange('B7').getValue() || 'All Payment Modes') : 'All Payment Modes';
+  var prevVendor = existing ? String(sheet.getRange('B8').getValue() || 'All Vendors') : 'All Vendors';
+  var prevStart = existing ? sheet.getRange('B9').getValue() : '';
+  var prevEnd = existing ? sheet.getRange('B10').getValue() : '';
 
   var existingFilter = sheet.getFilter();
   if (existingFilter) {
     existingFilter.remove();
   }
   sheet.clear();
-  sheet.setFrozenRows(12);
+  sheet.setFrozenRows(14);
 
   // Title Banner
   sheet.getRange('A1:J1').merge();
@@ -125,26 +128,32 @@ function ensureFilterDashboard_(ss, forceRebuild) {
   sheet.getRange('A3').setValue('Project Name').setFontWeight('bold');
   sheet.getRange('A4').setValue('Paid By (Username)').setFontWeight('bold');
   sheet.getRange('A5').setValue('Paid By (Consolidated)').setFontWeight('bold');
-  sheet.getRange('A6').setValue('Start Date (Inclusive)').setFontWeight('bold');
-  sheet.getRange('A7').setValue('End Date (Inclusive)').setFontWeight('bold');
+  sheet.getRange('A6').setValue('Category').setFontWeight('bold');
+  sheet.getRange('A7').setValue('Payment Mode').setFontWeight('bold');
+  sheet.getRange('A8').setValue('Vendor / Payee').setFontWeight('bold');
+  sheet.getRange('A9').setValue('Start Date (Inclusive)').setFontWeight('bold');
+  sheet.getRange('A10').setValue('End Date (Inclusive)').setFontWeight('bold');
 
   sheet.getRange('B3').setValue(prevProject || 'All Projects');
   sheet.getRange('B4').setValue(prevUser || 'All Users');
   sheet.getRange('B5').setValue(prevGroup || 'All Groups');
-  sheet.getRange('B6').setValue(prevStart || '');
-  sheet.getRange('B7').setValue(prevEnd || '');
+  sheet.getRange('B6').setValue(prevCat || 'All Categories');
+  sheet.getRange('B7').setValue(prevPay || 'All Payment Modes');
+  sheet.getRange('B8').setValue(prevVendor || 'All Vendors');
+  sheet.getRange('B9').setValue(prevStart || '');
+  sheet.getRange('B10').setValue(prevEnd || '');
 
-  sheet.getRange('B3:B7').setBackground('#F8FAFC').setBorder(true, true, true, true, true, true, '#CBD5E1', SpreadsheetApp.BorderStyle.SOLID);
-  sheet.getRange('B6:B7').setNumberFormat('dd-mm-yyyy');
+  sheet.getRange('B3:B10').setBackground('#F8FAFC').setBorder(true, true, true, true, true, true, '#CBD5E1', SpreadsheetApp.BorderStyle.SOLID);
+  sheet.getRange('B9:B10').setNumberFormat('dd-mm-yyyy');
 
-  sheet.getRange('A8:J8').merge();
+  sheet.getRange('A11:J11').merge();
   sheet
-    .getRange('A8')
+    .getRange('A11')
     .setValue('Tip: Double-click Start/End Date for calendar picker. Clear Start/End Date cells for All Time.')
     .setFontStyle('italic')
     .setFontColor('#64748B');
 
-  // Hidden helper option lists in X:Z for dynamic dropdowns
+  // Hidden helper option lists in X:AC for dynamic dropdowns
   sheet.getRange('X1').setValue('ProjectOptions');
   sheet.getRange('X2').setValue('All Projects');
   sheet.getRange('X3').setFormula('=IFNA(SORT(UNIQUE(FILTER(Expenses!B2:B, Expenses!B2:B<>""))), "")');
@@ -157,37 +166,55 @@ function ensureFilterDashboard_(ss, forceRebuild) {
   sheet.getRange('Z2').setValue('All Groups');
   sheet.getRange('Z3').setFormula('=IFNA(SORT(UNIQUE(FILTER(Expenses!I2:I, Expenses!I2:I<>""))), "")');
 
-  sheet.hideColumns(24, 3);
+  sheet.getRange('AA1').setValue('CategoryOptions');
+  sheet.getRange('AA2').setValue('All Categories');
+  sheet.getRange('AA3').setFormula('=IFNA(SORT(UNIQUE(FILTER(Expenses!F2:F, Expenses!F2:F<>""))), "")');
+
+  sheet.getRange('AB1').setValue('PaymentOptions');
+  sheet.getRange('AB2').setValue('All Payment Modes');
+  sheet.getRange('AB3').setFormula('=IFNA(SORT(UNIQUE(FILTER(Expenses!E2:E, Expenses!E2:E<>""))), "")');
+
+  sheet.getRange('AC1').setValue('VendorOptions');
+  sheet.getRange('AC2').setValue('All Vendors');
+  sheet.getRange('AC3').setFormula('=IFNA(SORT(UNIQUE(FILTER(Expenses!K2:K, Expenses!K2:K<>""))), "")');
+
+  sheet.hideColumns(24, 6);
 
   var projRule = SpreadsheetApp.newDataValidation().requireValueInRange(sheet.getRange('X2:X500'), true).setAllowInvalid(true).build();
   var userRule = SpreadsheetApp.newDataValidation().requireValueInRange(sheet.getRange('Y2:Y500'), true).setAllowInvalid(true).build();
   var groupRule = SpreadsheetApp.newDataValidation().requireValueInRange(sheet.getRange('Z2:Z500'), true).setAllowInvalid(true).build();
+  var catRule = SpreadsheetApp.newDataValidation().requireValueInRange(sheet.getRange('AA2:AA500'), true).setAllowInvalid(true).build();
+  var payRule = SpreadsheetApp.newDataValidation().requireValueInRange(sheet.getRange('AB2:AB500'), true).setAllowInvalid(true).build();
+  var vendorRule = SpreadsheetApp.newDataValidation().requireValueInRange(sheet.getRange('AC2:AC500'), true).setAllowInvalid(true).build();
   var dateRule = SpreadsheetApp.newDataValidation().requireDate().setAllowInvalid(true).build();
 
   sheet.getRange('B3').setDataValidation(projRule);
   sheet.getRange('B4').setDataValidation(userRule);
   sheet.getRange('B5').setDataValidation(groupRule);
-  sheet.getRange('B6:B7').setDataValidation(dateRule);
+  sheet.getRange('B6').setDataValidation(catRule);
+  sheet.getRange('B7').setDataValidation(payRule);
+  sheet.getRange('B8').setDataValidation(vendorRule);
+  sheet.getRange('B9:B10').setDataValidation(dateRule);
 
   // Live KPI Summary Panel (D2:H5)
   sheet.getRange('D2:H2').merge().setValue('DYNAMIC KPI SUMMARY').setFontWeight('bold').setBackground('#EEF2FF');
   sheet.getRange('D3').setValue('Total Expenses (INR)').setFontWeight('bold');
-  sheet.getRange('E3').setFormula('=SUM(G13:G)').setNumberFormat('"₹"#,##,##0.00').setFontWeight('bold');
+  sheet.getRange('E3').setFormula('=SUM(G15:G)').setNumberFormat('"₹"#,##,##0.00').setFontWeight('bold');
   sheet.getRange('D4').setValue('Transactions').setFontWeight('bold');
-  sheet.getRange('E4').setFormula('=COUNT(G13:G)').setNumberFormat('#,##0').setFontWeight('bold');
+  sheet.getRange('E4').setFormula('=COUNT(G15:G)').setNumberFormat('#,##0').setFontWeight('bold');
   sheet.getRange('D5').setValue('Average Expense').setFontWeight('bold');
-  sheet.getRange('E5').setFormula('=IF(COUNT(G13:G)>0, AVERAGE(G13:G), 0)').setNumberFormat('"₹"#,##,##0.00');
+  sheet.getRange('E5').setFormula('=IF(COUNT(G15:G)>0, AVERAGE(G15:G), 0)').setNumberFormat('"₹"#,##,##0.00');
 
   sheet.getRange('G3').setValue('Highest Expense').setFontWeight('bold');
-  sheet.getRange('H3').setFormula('=IF(COUNT(G13:G)>0, MAX(G13:G), 0)').setNumberFormat('"₹"#,##,##0.00');
+  sheet.getRange('H3').setFormula('=IF(COUNT(G15:G)>0, MAX(G15:G), 0)').setNumberFormat('"₹"#,##,##0.00');
   sheet.getRange('G4').setValue('Projects').setFontWeight('bold');
-  sheet.getRange('H4').setFormula('=IF(COUNT(G13:G)>0, COUNTA(UNIQUE(FILTER(B13:B, B13:B<>""))), 0)').setNumberFormat('#,##0');
+  sheet.getRange('H4').setFormula('=IF(COUNT(G15:G)>0, COUNTA(UNIQUE(FILTER(B15:B, B15:B<>""))), 0)').setNumberFormat('#,##0');
   sheet.getRange('G5').setValue('Users (Paid By)').setFontWeight('bold');
-  sheet.getRange('H5').setFormula('=IF(COUNT(G13:G)>0, COUNTA(UNIQUE(FILTER(C13:C, C13:C<>""))), 0)').setNumberFormat('#,##0');
+  sheet.getRange('H5').setFormula('=IF(COUNT(G15:G)>0, COUNTA(UNIQUE(FILTER(C15:C, C15:C<>""))), 0)').setNumberFormat('#,##0');
   sheet.getRange('D3:H5').setBackground('#F8FAFC');
 
-  // Filtered Transactions Table (A11:J)
-  sheet.getRange('A11:J11').merge().setValue('FILTERED TRANSACTIONS (AUTO-UPDATES FROM FILTERS B3:B7)').setFontWeight('bold').setBackground('#E0E7FF');
+  // Filtered Transactions Table (A13:J)
+  sheet.getRange('A13:J13').merge().setValue('FILTERED TRANSACTIONS (AUTO-UPDATES FROM FILTERS B3:B10)').setFontWeight('bold').setBackground('#E0E7FF');
   var txHeaders = [
     'Date',
     'Project Name',
@@ -200,7 +227,7 @@ function ensureFilterDashboard_(ss, forceRebuild) {
     'Description',
     'Added By',
   ];
-  sheet.getRange(12, 1, 1, txHeaders.length).setValues([txHeaders]).setFontWeight('bold').setBackground('#4E42C4').setFontColor('#FFFFFF');
+  sheet.getRange(14, 1, 1, txHeaders.length).setValues([txHeaders]).setFontWeight('bold').setBackground('#4E42C4').setFontColor('#FFFFFF');
 
   var filterFormula =
     '=IFNA(SORT(FILTER({Expenses!D2:D, Expenses!B2:B, Expenses!H2:H, Expenses!I2:I, Expenses!K2:K, Expenses!F2:F, Expenses!C2:C, Expenses!E2:E, Expenses!G2:G, Expenses!L2:L}, ' +
@@ -208,18 +235,21 @@ function ensureFilterDashboard_(ss, forceRebuild) {
     'IF($B$3="All Projects", ROW(Expenses!A2:A)>0, Expenses!B2:B=$B$3), ' +
     'IF($B$4="All Users", ROW(Expenses!A2:A)>0, Expenses!H2:H=$B$4), ' +
     'IF($B$5="All Groups", ROW(Expenses!A2:A)>0, Expenses!I2:I=$B$5), ' +
-    'IF($B$6="", ROW(Expenses!A2:A)>0, Expenses!D2:D>=$B$6), ' +
-    'IF($B$7="", ROW(Expenses!A2:A)>0, Expenses!D2:D<=$B$7)), 1, FALSE), "")';
-  sheet.getRange('A13').setFormula(filterFormula);
-  sheet.getRange('A13:A').setNumberFormat('dd-mm-yyyy');
-  sheet.getRange('G13:G').setNumberFormat('#,##,##0.00');
+    'IF($B$6="All Categories", ROW(Expenses!A2:A)>0, Expenses!F2:F=$B$6), ' +
+    'IF($B$7="All Payment Modes", ROW(Expenses!A2:A)>0, Expenses!E2:E=$B$7), ' +
+    'IF($B$8="All Vendors", ROW(Expenses!A2:A)>0, Expenses!K2:K=$B$8), ' +
+    'IF($B$9="", ROW(Expenses!A2:A)>0, Expenses!D2:D>=$B$9), ' +
+    'IF($B$10="", ROW(Expenses!A2:A)>0, Expenses!D2:D<=$B$10)), 1, FALSE), "")';
+  sheet.getRange('A15').setFormula(filterFormula);
+  sheet.getRange('A15:A').setNumberFormat('dd-mm-yyyy');
+  sheet.getRange('G15:G').setNumberFormat('#,##,##0.00');
 
   // Dynamic Summary Breakdowns (Independent column blocks L:N, P:R, T:V)
   sheet.getRange('L2:N2').merge().setValue('PROJECT SUMMARY (FILTERED)').setFontWeight('bold').setBackground('#EEF2FF');
   sheet
     .getRange('L3')
     .setFormula(
-      '=IFNA(QUERY({B13:B, G13:G}, "SELECT Col1, SUM(Col2), COUNT(Col2) WHERE Col1 <> \'\' GROUP BY Col1 ORDER BY SUM(Col2) DESC LABEL Col1 \'Project\', SUM(Col2) \'Total (INR)\', COUNT(Col2) \'Txns\'", 0), "")',
+      '=IFNA(QUERY({B15:B, G15:G}, "SELECT Col1, SUM(Col2), COUNT(Col2) WHERE Col1 <> \'\' GROUP BY Col1 ORDER BY SUM(Col2) DESC LABEL Col1 \'Project\', SUM(Col2) \'Total (INR)\', COUNT(Col2) \'Txns\'", 0), "")',
     );
   sheet.getRange('M4:M').setNumberFormat('#,##,##0.00');
 
@@ -227,7 +257,7 @@ function ensureFilterDashboard_(ss, forceRebuild) {
   sheet
     .getRange('P3')
     .setFormula(
-      '=IFNA(QUERY({C13:C, G13:G}, "SELECT Col1, SUM(Col2), COUNT(Col2) WHERE Col1 <> \'\' GROUP BY Col1 ORDER BY SUM(Col2) DESC LABEL Col1 \'Paid By\', SUM(Col2) \'Total (INR)\', COUNT(Col2) \'Txns\'", 0), "")',
+      '=IFNA(QUERY({C15:C, G15:G}, "SELECT Col1, SUM(Col2), COUNT(Col2) WHERE Col1 <> \'\' GROUP BY Col1 ORDER BY SUM(Col2) DESC LABEL Col1 \'Paid By\', SUM(Col2) \'Total (INR)\', COUNT(Col2) \'Txns\'", 0), "")',
     );
   sheet.getRange('Q4:Q').setNumberFormat('#,##,##0.00');
 
@@ -235,7 +265,7 @@ function ensureFilterDashboard_(ss, forceRebuild) {
   sheet
     .getRange('T3')
     .setFormula(
-      '=IFNA(QUERY({H13:H, G13:G}, "SELECT Col1, SUM(Col2), COUNT(Col2) WHERE Col1 <> \'\' GROUP BY Col1 ORDER BY SUM(Col2) DESC LABEL Col1 \'Payment Mode\', SUM(Col2) \'Total (INR)\', COUNT(Col2) \'Txns\'", 0), "")',
+      '=IFNA(QUERY({H15:H, G15:G}, "SELECT Col1, SUM(Col2), COUNT(Col2) WHERE Col1 <> \'\' GROUP BY Col1 ORDER BY SUM(Col2) DESC LABEL Col1 \'Payment Mode\', SUM(Col2) \'Total (INR)\', COUNT(Col2) \'Txns\'", 0), "")',
     );
   sheet.getRange('U4:U').setNumberFormat('#,##,##0.00');
 
@@ -259,8 +289,11 @@ function resetFilterDashboard() {
   sheet.getRange('B3').setValue('All Projects');
   sheet.getRange('B4').setValue('All Users');
   sheet.getRange('B5').setValue('All Groups');
-  sheet.getRange('B6').setValue('');
-  sheet.getRange('B7').setValue('');
+  sheet.getRange('B6').setValue('All Categories');
+  sheet.getRange('B7').setValue('All Payment Modes');
+  sheet.getRange('B8').setValue('All Vendors');
+  sheet.getRange('B9').setValue('');
+  sheet.getRange('B10').setValue('');
 }
 
 function rebuildFilterDashboard() {

@@ -20,6 +20,7 @@ import type {
   Expense,
   ExpenseInput,
   HealthResponse,
+  ReceiptScanResult,
   StorageMode,
   User,
   UserRole,
@@ -302,6 +303,26 @@ async function request<T>(
   return payload as T;
 }
 
+function buildReceiptFormData(uri: string, fileName?: string, mimeType?: string): Promise<FormData> | FormData {
+  const normalizedMime = mimeType === 'image/jpg' ? 'image/jpeg' : mimeType || 'image/jpeg';
+  const resolvedName = fileName || `receipt-${Date.now()}.jpg`;
+  const form = new FormData();
+  if (Platform.OS === 'web') {
+    return fetch(uri)
+      .then((res) => res.blob())
+      .then((blob) => {
+        form.append('receipt', blob, resolvedName);
+        return form;
+      });
+  }
+  form.append('receipt', {
+    uri,
+    name: resolvedName,
+    type: normalizedMime,
+  } as unknown as Blob);
+  return form;
+}
+
 export const api = {
   health: async (): Promise<HealthResponse> => {
     const { storageMode } = await hydrateClientConfig();
@@ -386,6 +407,11 @@ export const api = {
     if (filters.username && filters.username !== 'All Users') params.set('username', filters.username);
     if (filters.paidByGroup && filters.paidByGroup !== 'All Users') params.set('paidByGroup', filters.paidByGroup);
     if (filters.createdBy && filters.createdBy !== 'All Users') params.set('createdBy', filters.createdBy);
+    if (filters.category && filters.category !== 'All Categories') params.set('category', filters.category);
+    if (filters.paymentType && filters.paymentType !== 'All Payment Modes') {
+      params.set('paymentType', filters.paymentType);
+    }
+    if (filters.vendor && filters.vendor !== 'All Vendors') params.set('vendor', filters.vendor);
     if (filters.startDate) params.set('startDate', filters.startDate);
     if (filters.endDate) params.set('endDate', filters.endDate);
     if (filters.q) params.set('q', filters.q);
@@ -400,20 +426,24 @@ export const api = {
       return saveLocalReceipt(uri, fileName);
     }
 
-    const normalizedMime = mimeType === 'image/jpg' ? 'image/jpeg' : mimeType || 'image/jpeg';
-    const resolvedName = fileName || `receipt-${Date.now()}.jpg`;
-    const form = new FormData();
-    if (Platform.OS === 'web') {
-      const fileResponse = await fetch(uri);
-      const blob = await fileResponse.blob();
-      form.append('receipt', blob, resolvedName);
-    } else {
-      form.append('receipt', {
-        uri,
-        name: resolvedName,
-        type: normalizedMime,
-      } as unknown as Blob);
-    }
+    const form = await buildReceiptFormData(uri, fileName, mimeType);
     return request<{ url: string; path?: string }>('/upload', { method: 'POST', body: form }, 30000);
+  },
+  scanReceipt: async (uri: string, fileName?: string, mimeType?: string): Promise<ReceiptScanResult> => {
+    const { storageMode } = await hydrateClientConfig();
+    if (storageMode === 'local') {
+      return {
+        amount: null,
+        date: null,
+        vendor: null,
+        paymentType: null,
+        confidence: 'none',
+        source: 'local-offline',
+        message: 'Receipt auto-scan runs in Multi-User Server mode. Please enter the amount manually.',
+      };
+    }
+
+    const form = await buildReceiptFormData(uri, fileName, mimeType);
+    return request<ReceiptScanResult>('/receipts/scan', { method: 'POST', body: form }, 45000);
   },
 };

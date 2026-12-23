@@ -67,5 +67,6 @@ CREATE INDEX IF NOT EXISTS idx_expenses_category ON expenses(category);
 CREATE INDEX IF NOT EXISTS idx_expenses_created_by ON expenses(created_by);
 CREATE INDEX IF NOT EXISTS idx_expenses_paid_by ON expenses(paid_by);
 CREATE INDEX IF NOT EXISTS idx_expenses_paid_by_consolidated ON expenses(paid_by_consolidated);
+CREATE INDEX IF NOT EXISTS idx_expenses_vendor ON expenses(vendor);
 CREATE INDEX IF NOT EXISTS idx_expenses_archived ON expenses(archived_at);
 CREATE INDEX IF NOT EXISTS idx_audit_expense_id ON expense_audit_logs(expense_id);

@@ -137,16 +137,20 @@ export function computeDashboardData(
   const projectSet = new Set<string>();
   const paidBySet = new Set<string>();
   const consolidatedSet = new Set<string>();
+  const vendorSet = new Set<string>();
   const categorySet = new Set<string>();
   const paymentTypeSet = new Set<string>();
+  const monthSet = new Set<string>();
   const createdByOptionsMap = new Map<string, { id: string | number; name: string }>();
 
   for (const item of activeItems) {
     if (item.project) projectSet.add(item.project);
     if (item.paidBy) paidBySet.add(item.paidBy);
     if (item.paidByConsolidated) consolidatedSet.add(item.paidByConsolidated);
+    if (item.vendor) vendorSet.add(item.vendor);
     if (item.category) categorySet.add(item.category);
     if (item.paymentType) paymentTypeSet.add(item.paymentType);
+    if (item.date && /^\d{4}-\d{2}/.test(item.date)) monthSet.add(item.date.slice(0, 7));
     if (item.createdById && item.createdByName) {
       createdByOptionsMap.set(String(item.createdById), {
         id: item.createdById,
@@ -170,6 +174,15 @@ export function computeDashboardData(
       }
       if (query.createdBy && query.createdBy !== 'All Users' && query.createdBy !== 'All') {
         if (String(item.createdById ?? '') !== String(query.createdBy)) return false;
+      }
+      if (query.category && query.category !== 'All Categories' && query.category !== 'All') {
+        if (item.category !== query.category) return false;
+      }
+      if (query.paymentType && query.paymentType !== 'All Payment Modes' && query.paymentType !== 'All') {
+        if (item.paymentType !== query.paymentType) return false;
+      }
+      if (query.vendor && query.vendor !== 'All Vendors' && query.vendor !== 'All') {
+        if ((item.vendor || '') !== query.vendor) return false;
       }
       if (query.startDate && item.date < query.startDate) return false;
       if (query.endDate && item.date > query.endDate) return false;
@@ -377,8 +390,10 @@ export function computeDashboardData(
       paidByUsers: Array.from(paidBySet).sort((a, b) => a.localeCompare(b)),
       consolidatedUsers: Array.from(consolidatedSet).sort((a, b) => a.localeCompare(b)),
       createdByUsers: Array.from(createdByOptionsMap.values()).sort((a, b) => a.name.localeCompare(b.name)),
+      vendors: Array.from(vendorSet).sort((a, b) => a.localeCompare(b)),
       categories: Array.from(categorySet).sort((a, b) => a.localeCompare(b)),
       paymentTypes: Array.from(paymentTypeSet).sort((a, b) => a.localeCompare(b)),
+      months: Array.from(monthSet).sort((a, b) => b.localeCompare(a)),
     },
     byProject,
     byUser,
