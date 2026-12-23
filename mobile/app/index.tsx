@@ -18,11 +18,18 @@ import { Ionicons } from '@expo/vector-icons';
 import {
   api,
   canModifyExpense,
-  getActiveStorageMode,
+  clearAuthSession,
+  getAuthToken,
   getAuthUser,
   hydrateClientConfig,
   setOnUnauthorized,
 } from '../src/api';
+import {
+  connectWorkspaceSocket,
+  disconnectWorkspaceSocket,
+  reconnectWorkspaceSocketIfNeeded,
+  type RealtimeStatus,
+} from '../src/realtime';
 import {
   CATEGORIES,
   PAYMENT_TYPES,
@@ -39,7 +46,6 @@ import type {
   DashboardFilterQuery,
   Expense,
   SortOrder,
-  StorageMode,
   TrendGranularity,
   User,
   UserFilterScope,
@@ -102,8 +108,10 @@ function buildDashboardQuery(
 
 export default function HomeScreen() {
   const [configReady, setConfigReady] = useState(false);
-  const [storageMode, setModeState] = useState<StorageMode>(getActiveStorageMode());
   const [authUser, setAuthUser] = useState<User | null>(getAuthUser());
+  const [authToken, setAuthToken] = useState<string | null>(getAuthToken());
+  const [realtimeStatus, setRealtimeStatus] = useState<RealtimeStatus>('disconnected');
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
 
   const [items, setItems] = useState<Expense[]>([]);
   const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
@@ -173,11 +181,11 @@ export default function HomeScreen() {
       if (showLoader) setLoading(true);
       try {
         const cfg = await hydrateClientConfig();
-        setModeState(cfg.storageMode);
+        setAuthToken(cfg.token);
         setAuthUser(cfg.user);
         setConfigReady(true);
 
-        if (cfg.storageMode === 'server' && !cfg.token) {
+        if (!cfg.token) {
           setItems([]);
           setDashboardData(null);
           setError('');
@@ -188,7 +196,12 @@ export default function HomeScreen() {
         const activeG = overrideGranularity || trendGranularity;
         const query = buildDashboardQuery(activeF, activeG, dashTxSearch, dashTxSort);
 
-        const [rows, dash] = await Promise.all([api.listExpenses(), api.dashboard(query)]);
+        const [freshUser, rows, dash] = await Promise.all([
+          api.me().catch(() => cfg.user),
+          api.listExpenses(),
+          api.dashboard(query),
+        ]);
+        if (freshUser) setAuthUser(freshUser);
         setItems(rows);
         setDashboardData(dash);
         setError('');
@@ -204,7 +217,9 @@ export default function HomeScreen() {
 
   useEffect(() => {
     setOnUnauthorized(() => {
+      disconnectWorkspaceSocket();
       setAuthUser(null);
+      setAuthToken(null);
       setItems([]);
       setDashboardData(null);
     });
@@ -218,8 +233,24 @@ export default function HomeScreen() {
   }, []);
 
   useEffect(() => {
+    if (!authToken || !authUser) {
+      disconnectWorkspaceSocket();
+      setRealtimeStatus('disconnected');
+      return;
+    }
+    const disconnect = connectWorkspaceSocket(authToken, {
+      onStatusChange: setRealtimeStatus,
+      onExpenseChanged: () => {
+        loadAllData(false);
+      },
+    });
+    return () => disconnect();
+  }, [authToken, authUser?.id, loadAllData]);
+
+  useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active' && getActiveStorageMode() === 'server' && getAuthUser()) {
+      if (state === 'active' && getAuthUser()) {
+        reconnectWorkspaceSocketIfNeeded();
         loadAllData(false);
       }
     });
@@ -392,10 +423,11 @@ export default function HomeScreen() {
     setEditing(null);
     setDefaultProjectForForm(undefined);
     await loadAllData(false);
+    const syncNote = saved.sheetsSyncStatus === 'pending' ? ' Google Sheets sync pending retry.' : '';
     setSuccessMsg(
       mode === 'created'
-        ? `Added ${formatMoney(saved.amount)} expense for ${saved.project}.`
-        : `Updated ${saved.project} expense (${formatMoney(saved.amount)}).`,
+        ? `Added ${formatMoney(saved.amount)} expense for ${saved.project}.${syncNote}`
+        : `Updated ${saved.project} expense (${formatMoney(saved.amount)}).${syncNote}`,
     );
   };
 
@@ -465,26 +497,34 @@ export default function HomeScreen() {
   };
 
   const handleAuthenticated = async (session: AuthSession) => {
+    setAuthToken(session.token);
     setAuthUser(session.user);
-    setModeState('server');
+    setProfileMenuOpen(false);
     setTab('Dashboard');
     await loadAllData(true);
   };
 
-  const handleSwitchToOffline = async () => {
-    setModeState('local');
+  const handleLogout = async () => {
+    disconnectWorkspaceSocket();
+    await clearAuthSession();
+    setProfileMenuOpen(false);
+    setAuthToken(null);
     setAuthUser(null);
-    setTab('Dashboard');
-    await loadAllData(true);
+    setItems([]);
+    setDashboardData(null);
   };
 
-  if (configReady && storageMode === 'server' && !authUser) {
-    return <AuthScreen onAuthenticated={handleAuthenticated} onSwitchToOffline={handleSwitchToOffline} />;
+  if (configReady && !authUser) {
+    return <AuthScreen onAuthenticated={handleAuthenticated} />;
   }
 
   const currentSortLabel = SORT_OPTIONS.find((s) => s.value === sortOrder)?.label || 'Newest first';
   const currentDashSortLabel = SORT_OPTIONS.find((s) => s.value === dashTxSort)?.label || 'Newest first';
-  const checkCanModify = (exp: Expense) => canModifyExpense(exp, authUser, storageMode);
+  const checkCanModify = (exp: Expense) => canModifyExpense(exp, authUser, 'server');
+  const formattedRole = authUser?.role
+    ? authUser.role.charAt(0).toUpperCase() + authUser.role.slice(1)
+    : 'Employee';
+  const accountStatusLabel = authUser?.active === false ? 'Disabled' : 'Active';
 
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'left', 'right']}>
@@ -501,24 +541,28 @@ export default function HomeScreen() {
                 <Ionicons name="wallet" size={21} color="#5145C8" />
               </View>
               <View>
-                <Text style={styles.brand}>PULSE</Text>
-                <Text style={styles.brandSub}>SMART EXPENSE TRACKER · RSR TECHNOLOGIES</Text>
+                <Text style={styles.brand}>EXPENSE TRACKER</Text>
+                <View style={styles.liveRow}>
+                  <View
+                    style={[
+                      styles.liveDot,
+                      realtimeStatus === 'connected'
+                        ? styles.liveDotOn
+                        : realtimeStatus === 'connecting'
+                          ? styles.liveDotWait
+                          : styles.liveDotOff,
+                    ]}
+                  />
+                  <Text style={styles.brandSub}>
+                    {realtimeStatus === 'connected' ? 'LIVE SHARED WORKSPACE' : 'CONNECTING TO WORKSPACE'}
+                  </Text>
+                </View>
               </View>
             </View>
             <Pressable onPress={() => openCreate()} style={styles.headerAdd}>
               <Ionicons name="add" color="#252058" size={18} />
               <Text style={styles.headerAddText}>Add Expense</Text>
             </Pressable>
-          </View>
-          <View style={styles.headerBottomRow}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.headerTitle}>Financial Intelligence Dashboard</Text>
-              <Text style={styles.headerCaption}>
-                {storageMode === 'server' && authUser
-                  ? `Signed in as ${authUser.name} (${authUser.role})`
-                  : 'On-device SQLite · Offline-ready'}
-              </Text>
-            </View>
           </View>
         </LinearGradient>
       </View>
@@ -554,6 +598,68 @@ export default function HomeScreen() {
           </View>
         ) : tab === 'Dashboard' ? (
           <>
+            {authUser ? (
+              <View style={styles.profileCard}>
+                <Pressable onPress={() => setProfileMenuOpen((v) => !v)} style={styles.profileHeaderRow}>
+                  <View style={styles.profileAvatar}>
+                    <Text style={styles.profileAvatarText}>
+                      {(authUser.name || 'U').slice(0, 1).toUpperCase()}
+                    </Text>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.profileWelcome}>Welcome, {authUser.name}!</Text>
+                    <Text style={styles.profileEmail} numberOfLines={1}>
+                      {authUser.email}
+                    </Text>
+                    <View style={styles.profileBadges}>
+                      <View style={styles.profileRoleChip}>
+                        <Text style={styles.profileRoleText}>Role: {formattedRole}</Text>
+                      </View>
+                      <View
+                        style={[
+                          styles.profileStatusChip,
+                          authUser.active === false && styles.profileStatusDisabled,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.profileStatusText,
+                            authUser.active === false && styles.profileStatusDisabledText,
+                          ]}
+                        >
+                          Status: {accountStatusLabel}
+                        </Text>
+                      </View>
+                    </View>
+                  </View>
+                  <Ionicons name={profileMenuOpen ? 'chevron-up' : 'chevron-down'} size={20} color="#6E748B" />
+                </Pressable>
+
+                {profileMenuOpen ? (
+                  <View style={styles.profileDropdown}>
+                    <View style={styles.profileMetaRow}>
+                      <Text style={styles.profileMetaLabel}>Full Name</Text>
+                      <Text style={styles.profileMetaValue}>{authUser.name}</Text>
+                    </View>
+                    <View style={styles.profileMetaRow}>
+                      <Text style={styles.profileMetaLabel}>Email Address</Text>
+                      <Text style={styles.profileMetaValue}>{authUser.email}</Text>
+                    </View>
+                    <View style={styles.profileMetaRow}>
+                      <Text style={styles.profileMetaLabel}>Role / Status</Text>
+                      <Text style={styles.profileMetaValue}>
+                        {formattedRole} · {accountStatusLabel}
+                      </Text>
+                    </View>
+                    <Pressable onPress={handleLogout} style={styles.logoutBtn}>
+                      <Ionicons name="log-out-outline" size={17} color="#FFFFFF" />
+                      <Text style={styles.logoutBtnText}>Logout</Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
             <DashboardFiltersBar
               draft={draftFilters}
               applied={appliedFilters}
@@ -761,7 +867,7 @@ export default function HomeScreen() {
               </Pressable>
             </View>
 
-            {storageMode === 'server' && authUser ? (
+            {authUser ? (
               <View style={styles.scopeRow}>
                 <FilterChip label="All Team Expenses" active={!onlyMine} onPress={() => setOnlyMine(false)} />
                 <FilterChip label="Created by Me" active={onlyMine} onPress={() => setOnlyMine(true)} />
@@ -899,15 +1005,7 @@ export default function HomeScreen() {
             ) : null}
           </>
         ) : (
-          <SettingsView
-            expenses={items}
-            onEndpointUpdated={() => loadAllData(true)}
-            onSignedOut={() => {
-              setAuthUser(null);
-              setItems([]);
-              setDashboardData(null);
-            }}
-          />
+          <SettingsView expenses={items} realtimeStatus={realtimeStatus} />
         )}
       </ScrollView>
 
@@ -1053,8 +1151,65 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  brand: { color: '#FFFFFF', fontSize: 18, fontWeight: '900', letterSpacing: 2 },
-  brandSub: { color: '#D8D5FF', fontSize: 9, fontWeight: '800', letterSpacing: 0.6, marginTop: 2 },
+  brand: { color: '#FFFFFF', fontSize: 18, fontWeight: '900', letterSpacing: 1.5 },
+  liveRow: { flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 3 },
+  liveDot: { width: 7, height: 7, borderRadius: 4 },
+  liveDotOn: { backgroundColor: '#34D399' },
+  liveDotWait: { backgroundColor: '#FBBF24' },
+  liveDotOff: { backgroundColor: '#F87171' },
+  brandSub: { color: '#D8D5FF', fontSize: 9, fontWeight: '800', letterSpacing: 0.6 },
+  profileCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 18,
+    padding: 14,
+    marginBottom: 14,
+    borderWidth: 1,
+    borderColor: '#E5E8F4',
+    shadowColor: '#252058',
+    shadowOpacity: 0.05,
+    shadowRadius: 8,
+    elevation: 2,
+  },
+  profileHeaderRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  profileAvatar: {
+    width: 46,
+    height: 46,
+    borderRadius: 15,
+    backgroundColor: '#5145C8',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  profileAvatarText: { color: '#FFFFFF', fontSize: 20, fontWeight: '900' },
+  profileWelcome: { color: '#211F3D', fontSize: 16, fontWeight: '900' },
+  profileEmail: { color: '#6E748B', fontSize: 12, marginTop: 2 },
+  profileBadges: { flexDirection: 'row', gap: 6, marginTop: 6, flexWrap: 'wrap' },
+  profileRoleChip: { backgroundColor: '#EEF2FF', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8 },
+  profileRoleText: { color: '#4338CA', fontSize: 10, fontWeight: '800' },
+  profileStatusChip: { backgroundColor: '#ECFDF5', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8 },
+  profileStatusText: { color: '#14805C', fontSize: 10, fontWeight: '800' },
+  profileStatusDisabled: { backgroundColor: '#FFF1F0' },
+  profileStatusDisabledText: { color: '#C81E1E' },
+  profileDropdown: {
+    marginTop: 12,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: '#F1F2F8',
+    gap: 6,
+  },
+  profileMetaRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  profileMetaLabel: { color: '#7A8096', fontSize: 12, fontWeight: '700' },
+  profileMetaValue: { color: '#211F3D', fontSize: 12, fontWeight: '700' },
+  logoutBtn: {
+    marginTop: 8,
+    minHeight: 40,
+    borderRadius: 11,
+    backgroundColor: '#DC2626',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  logoutBtnText: { color: '#FFFFFF', fontSize: 13, fontWeight: '800' },
   headerAdd: {
     flexDirection: 'row',
     alignItems: 'center',

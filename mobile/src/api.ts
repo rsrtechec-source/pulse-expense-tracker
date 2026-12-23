@@ -3,16 +3,6 @@ import * as SecureStore from 'expo-secure-store';
 import { Platform, type ImageSourcePropType } from 'react-native';
 import type * as ImagePicker from 'expo-image-picker';
 import { ALLOWED_RECEIPT_MIME_TYPES, MAX_RECEIPT_BYTES } from './constants';
-import {
-  archiveLocalExpense,
-  checkLocalDbHealth,
-  createLocalExpense,
-  deleteLocalExpense,
-  listLocalExpenses,
-  saveLocalReceipt,
-  updateLocalExpense,
-} from './localDb';
-import { computeDashboardData } from './utils/calculations';
 import type {
   AuthSession,
   DashboardData,
@@ -26,21 +16,14 @@ import type {
   UserRole,
 } from './types';
 
-const API_URL_STORAGE_KEY = 'pulse_api_url_override';
-const STORAGE_MODE_KEY = 'pulse_storage_mode';
 const AUTH_TOKEN_KEY = 'pulse_auth_token';
 const AUTH_USER_KEY = 'pulse_auth_user';
-const DEFAULT_API_URL = (process.env.EXPO_PUBLIC_API_URL || 'http://localhost:4000/api').replace(/\/+$/, '');
+const DEFAULT_API_URL = (
+  process.env.EXPO_PUBLIC_API_URL || 'https://pulse-expense-api.onrender.com/api'
+).replace(/\/+$/, '');
 
-function isLocalhostUrl(url: string): boolean {
-  return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(url.trim());
-}
-
-const DEFAULT_STORAGE_MODE: StorageMode =
-  DEFAULT_API_URL && !isLocalhostUrl(DEFAULT_API_URL) ? 'server' : 'local';
-
-let activeApiUrl = DEFAULT_API_URL;
-let activeStorageMode: StorageMode = DEFAULT_STORAGE_MODE;
+const activeApiUrl = DEFAULT_API_URL;
+const activeStorageMode: StorageMode = 'server';
 let activeToken: string | null = null;
 let activeUser: User | null = null;
 let hydrated = false;
@@ -93,11 +76,15 @@ export function getAuthUser(): User | null {
   return activeUser;
 }
 
-export function canModifyExpense(expense: Expense, user: User | null, mode: StorageMode): boolean {
+export function canModifyExpense(expense: Expense, user: User | null, mode: StorageMode = 'server'): boolean {
   if (mode === 'local') return true;
   if (!user) return false;
-  if (user.role === 'admin') return true;
-  return expense.createdById !== null && expense.createdById !== undefined && String(expense.createdById) === String(user.id);
+  if (user.role === 'admin' || user.role === 'manager') return true;
+  return (
+    expense.createdById !== null &&
+    expense.createdById !== undefined &&
+    String(expense.createdById) === String(user.id)
+  );
 }
 
 export async function hydrateClientConfig(): Promise<{
@@ -115,18 +102,10 @@ export async function hydrateClientConfig(): Promise<{
     };
   }
   try {
-    const [savedUrl, savedMode, savedToken, savedUser] = await Promise.all([
-      AsyncStorage.getItem(API_URL_STORAGE_KEY),
-      AsyncStorage.getItem(STORAGE_MODE_KEY),
+    const [savedToken, savedUser] = await Promise.all([
       readSecret(AUTH_TOKEN_KEY),
       AsyncStorage.getItem(AUTH_USER_KEY),
     ]);
-    if (savedUrl && /^https?:\/\//i.test(savedUrl.trim())) {
-      activeApiUrl = savedUrl.trim().replace(/\/+$/, '');
-    }
-    if (savedMode === 'local' || savedMode === 'server') {
-      activeStorageMode = savedMode;
-    }
     if (savedToken) {
       activeToken = savedToken;
     }
@@ -134,7 +113,7 @@ export async function hydrateClientConfig(): Promise<{
       activeUser = JSON.parse(savedUser) as User;
     }
   } catch {
-    // Keep safe defaults if storage is unavailable
+    // Keep safe defaults if secure storage is temporarily unavailable
   }
   hydrated = true;
   return {
@@ -165,34 +144,6 @@ export async function clearAuthSession(): Promise<void> {
   activeToken = null;
   activeUser = null;
   await Promise.all([deleteSecret(AUTH_TOKEN_KEY), AsyncStorage.removeItem(AUTH_USER_KEY)]);
-}
-
-export async function setStorageMode(mode: StorageMode): Promise<StorageMode> {
-  activeStorageMode = mode;
-  await AsyncStorage.setItem(STORAGE_MODE_KEY, mode);
-  hydrated = true;
-  return activeStorageMode;
-}
-
-export async function setCustomApiUrl(url: string | null): Promise<string> {
-  if (!url || !url.trim()) {
-    activeApiUrl = DEFAULT_API_URL;
-    await AsyncStorage.removeItem(API_URL_STORAGE_KEY);
-    hydrated = true;
-    return activeApiUrl;
-  }
-
-  const normalized = url.trim().replace(/\/+$/, '');
-  if (!/^https?:\/\/[^/\s]+/i.test(normalized)) {
-    throw new Error('Enter a valid http:// or https:// API URL (for example https://your-api.onrender.com/api).');
-  }
-  if (normalized !== activeApiUrl) {
-    await clearAuthSession();
-  }
-  activeApiUrl = normalized;
-  await AsyncStorage.setItem(API_URL_STORAGE_KEY, normalized);
-  hydrated = true;
-  return activeApiUrl;
 }
 
 export function getApiServerOrigin(): string {
@@ -285,9 +236,9 @@ async function request<T>(
     });
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error(`Request timed out connecting to ${activeApiUrl}. Verify the server URL and internet/Wi-Fi connection.`);
+      throw new Error('Request timed out connecting to the server. Check your internet connection and tap Retry.');
     }
-    throw new Error(`Cannot connect to the API at ${activeApiUrl}. Check that the Express server is running and reachable.`);
+    throw new Error('Unable to connect to the shared company server. Check your network connection and tap Retry.');
   } finally {
     clearTimeout(timer);
   }
@@ -303,33 +254,26 @@ async function request<T>(
   return payload as T;
 }
 
-function buildReceiptFormData(uri: string, fileName?: string, mimeType?: string): Promise<FormData> | FormData {
+async function buildReceiptFormData(uri: string, fileName?: string, mimeType?: string): Promise<FormData> {
   const normalizedMime = mimeType === 'image/jpg' ? 'image/jpeg' : mimeType || 'image/jpeg';
   const resolvedName = fileName || `receipt-${Date.now()}.jpg`;
   const form = new FormData();
   if (Platform.OS === 'web') {
-    return fetch(uri)
-      .then((res) => res.blob())
-      .then((blob) => {
-        form.append('receipt', blob, resolvedName);
-        return form;
-      });
+    const fileResponse = await fetch(uri);
+    const blob = await fileResponse.blob();
+    form.append('receipt', blob, resolvedName);
+  } else {
+    form.append('receipt', {
+      uri,
+      name: resolvedName,
+      type: normalizedMime,
+    } as unknown as Blob);
   }
-  form.append('receipt', {
-    uri,
-    name: resolvedName,
-    type: normalizedMime,
-  } as unknown as Blob);
   return form;
 }
 
 export const api = {
   health: async (): Promise<HealthResponse> => {
-    const { storageMode } = await hydrateClientConfig();
-    if (storageMode === 'local') {
-      const local = await checkLocalDbHealth();
-      return { ...local, mode: 'local' };
-    }
     const remote = await request<HealthResponse>('/health', {}, 35000, false);
     return { ...remote, mode: 'server' };
   },
@@ -351,6 +295,20 @@ export const api = {
     );
     return saveAuthSession(session);
   },
+  forgotPassword: (email: string) =>
+    request<{ sent: boolean; message: string }>(
+      '/auth/forgot-password',
+      { method: 'POST', body: JSON.stringify({ email }) },
+      35000,
+      false,
+    ),
+  resetPassword: (token: string, newPassword: string) =>
+    request<{ reset: boolean; message: string }>(
+      '/auth/reset-password',
+      { method: 'POST', body: JSON.stringify({ token, newPassword }) },
+      35000,
+      false,
+    ),
   me: async (): Promise<User> => {
     const res = await request<{ user: User }>('/auth/me');
     if (activeToken) {
@@ -359,6 +317,11 @@ export const api = {
     return res.user;
   },
   listUsers: () => request<User[]>('/users'),
+  createUser: (payload: { name: string; email: string; password: string; role?: UserRole }) =>
+    request<User>('/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   updateUser: (id: string | number, patch: { role?: UserRole; active?: boolean }) =>
     request<User>(`/users/${encodeURIComponent(String(id))}`, {
       method: 'PATCH',
@@ -366,42 +329,27 @@ export const api = {
     }),
   syncGoogleSheets: () =>
     request<{ synced: boolean; count: number }>('/sheets/sync', { method: 'POST' }, 25000),
-  listExpenses: async (): Promise<Expense[]> => {
-    const { storageMode } = await hydrateClientConfig();
-    if (storageMode === 'local') return listLocalExpenses();
-    return request<Expense[]>('/expenses');
-  },
-  createExpense: async (expense: ExpenseInput): Promise<Expense> => {
-    const { storageMode } = await hydrateClientConfig();
-    if (storageMode === 'local') return createLocalExpense(expense);
-    return request<Expense>('/expenses', { method: 'POST', body: JSON.stringify(expense) });
-  },
-  updateExpense: async (id: string | number, expense: ExpenseInput): Promise<Expense> => {
-    const { storageMode } = await hydrateClientConfig();
-    if (storageMode === 'local') return updateLocalExpense(id, expense);
-    return request<Expense>(`/expenses/${encodeURIComponent(String(id))}`, {
+  retryGoogleSheets: () =>
+    request<{ processed: number; succeeded: number; remaining: number; googleSheets?: HealthResponse['googleSheets'] }>(
+      '/sheets/retry',
+      { method: 'POST' },
+      25000,
+    ),
+  listExpenses: async (): Promise<Expense[]> => request<Expense[]>('/expenses'),
+  createExpense: async (expense: ExpenseInput): Promise<Expense> =>
+    request<Expense>('/expenses', { method: 'POST', body: JSON.stringify(expense) }),
+  updateExpense: async (id: string | number, expense: ExpenseInput): Promise<Expense> =>
+    request<Expense>(`/expenses/${encodeURIComponent(String(id))}`, {
       method: 'PUT',
       body: JSON.stringify(expense),
-    });
-  },
-  archiveExpense: async (id: string | number): Promise<{ archived: boolean }> => {
-    const { storageMode } = await hydrateClientConfig();
-    if (storageMode === 'local') return archiveLocalExpense(id);
-    return request<{ archived: boolean }>(`/expenses/${encodeURIComponent(String(id))}/archive`, {
+    }),
+  archiveExpense: async (id: string | number): Promise<{ archived: boolean }> =>
+    request<{ archived: boolean }>(`/expenses/${encodeURIComponent(String(id))}/archive`, {
       method: 'POST',
-    });
-  },
-  deleteExpense: async (id: string | number): Promise<{ deleted: boolean }> => {
-    const { storageMode } = await hydrateClientConfig();
-    if (storageMode === 'local') return deleteLocalExpense(id);
-    return request<{ deleted: boolean }>(`/expenses/${encodeURIComponent(String(id))}`, { method: 'DELETE' });
-  },
+    }),
+  deleteExpense: async (id: string | number): Promise<{ deleted: boolean }> =>
+    request<{ deleted: boolean }>(`/expenses/${encodeURIComponent(String(id))}`, { method: 'DELETE' }),
   dashboard: async (filters: DashboardFilterQuery = {}): Promise<DashboardData> => {
-    const { storageMode } = await hydrateClientConfig();
-    if (storageMode === 'local') {
-      const rows = await listLocalExpenses();
-      return computeDashboardData(rows, filters);
-    }
     const params = new URLSearchParams();
     if (filters.projectName && filters.projectName !== 'All Projects') params.set('projectName', filters.projectName);
     if (filters.username && filters.username !== 'All Users') params.set('username', filters.username);
@@ -421,28 +369,10 @@ export const api = {
     return request<DashboardData>(`/expenses/dashboard${qs ? `?${qs}` : ''}`);
   },
   uploadReceipt: async (uri: string, fileName?: string, mimeType?: string): Promise<{ url: string; path?: string }> => {
-    const { storageMode } = await hydrateClientConfig();
-    if (storageMode === 'local') {
-      return saveLocalReceipt(uri, fileName);
-    }
-
     const form = await buildReceiptFormData(uri, fileName, mimeType);
     return request<{ url: string; path?: string }>('/upload', { method: 'POST', body: form }, 30000);
   },
   scanReceipt: async (uri: string, fileName?: string, mimeType?: string): Promise<ReceiptScanResult> => {
-    const { storageMode } = await hydrateClientConfig();
-    if (storageMode === 'local') {
-      return {
-        amount: null,
-        date: null,
-        vendor: null,
-        paymentType: null,
-        confidence: 'none',
-        source: 'local-offline',
-        message: 'Receipt auto-scan runs in Multi-User Server mode. Please enter the amount manually.',
-      };
-    }
-
     const form = await buildReceiptFormData(uri, fileName, mimeType);
     return request<ReceiptScanResult>('/receipts/scan', { method: 'POST', body: form }, 45000);
   },

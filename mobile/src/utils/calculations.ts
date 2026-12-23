@@ -15,6 +15,8 @@ export type ExpenseFilters = {
 export function compareExpensesByDateDesc(a: Expense, b: Expense): number {
   const dateDiff = (b.date || '').localeCompare(a.date || '');
   if (dateDiff !== 0) return dateDiff;
+  const createdDiff = (b.createdAt || '').localeCompare(a.createdAt || '');
+  if (createdDiff !== 0) return createdDiff;
   return Number(b.id || 0) - Number(a.id || 0);
 }
 
@@ -76,7 +78,9 @@ export function sortExpensesList(rows: Expense[], sort: SortOrder = 'newest'): E
     switch (sort) {
       case 'oldest': {
         const diff = (a.date || '').localeCompare(b.date || '');
-        return diff !== 0 ? diff : Number(a.id || 0) - Number(b.id || 0);
+        if (diff !== 0) return diff;
+        const createdDiff = (a.createdAt || '').localeCompare(b.createdAt || '');
+        return createdDiff !== 0 ? createdDiff : Number(a.id || 0) - Number(b.id || 0);
       }
       case 'highest':
         return Number(b.amount || 0) - Number(a.amount || 0) || compareExpensesByDateDesc(a, b);

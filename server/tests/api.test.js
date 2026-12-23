@@ -26,7 +26,11 @@ function createMockPool() {
   const users = [];
   const expenses = [];
   const auditLogs = [];
+  const resetTokens = [];
+  const sheetsQueue = [];
   const receipts = new Map();
+  let nextQueueId = 1;
+  let nextTokenId = 1;
 
   const attachCreator = (row) => {
     const creator = users.find((u) => String(u.id) === String(row.createdById));
@@ -144,6 +148,11 @@ function createMockPool() {
       return { rows: [user], rowCount: 1 };
     }
 
+    if (normalized.startsWith('SELECT id, name, email, active FROM users WHERE email = $1')) {
+      const found = users.filter((u) => u.email === params[0]);
+      return { rows: found, rowCount: found.length };
+    }
+
     if (normalized.startsWith('SELECT id, name, email, password_hash, role, active')) {
       const found = users.filter((u) => u.email === params[0]);
       return { rows: found, rowCount: found.length };
@@ -156,6 +165,95 @@ function createMockPool() {
 
     if (normalized.startsWith('SELECT id, name, email, role, active, created_at AS "createdAt" FROM users ORDER BY')) {
       return { rows: [...users], rowCount: users.length };
+    }
+
+    if (normalized.startsWith('UPDATE users SET password_hash = $1')) {
+      const [password_hash, id] = params;
+      const user = users.find((u) => String(u.id) === String(id));
+      if (!user) return { rows: [], rowCount: 0 };
+      user.password_hash = password_hash;
+      return { rows: [user], rowCount: 1 };
+    }
+
+    if (normalized.startsWith('UPDATE password_reset_tokens SET used_at = NOW()')) {
+      const userId = params[0];
+      resetTokens.forEach((t) => {
+        if (String(t.userId) === String(userId) && !t.usedAt) {
+          t.usedAt = new Date().toISOString();
+        }
+      });
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (normalized.startsWith('INSERT INTO password_reset_tokens')) {
+      const [userId, tokenHash, expiresAt] = params;
+      resetTokens.push({
+        id: nextTokenId++,
+        userId,
+        tokenHash,
+        expiresAt,
+        usedAt: null,
+      });
+      return { rows: [{ id: nextTokenId - 1 }], rowCount: 1 };
+    }
+
+    if (normalized.includes('FROM password_reset_tokens WHERE token_hash = $1')) {
+      const found = resetTokens.filter((t) => t.tokenHash === params[0]);
+      return { rows: found, rowCount: found.length };
+    }
+
+    if (normalized.startsWith('SELECT COUNT(*)::int AS count FROM sheets_sync_queue')) {
+      return { rows: [{ count: sheetsQueue.length }], rowCount: 1 };
+    }
+
+    if (normalized.startsWith('DELETE FROM sheets_sync_queue WHERE expense_id = $1')) {
+      for (let i = sheetsQueue.length - 1; i >= 0; i -= 1) {
+        if (String(sheetsQueue[i].expense_id) === String(params[0])) sheetsQueue.splice(i, 1);
+      }
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (normalized === 'DELETE FROM sheets_sync_queue') {
+      sheetsQueue.length = 0;
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (normalized.startsWith('DELETE FROM sheets_sync_queue WHERE id = $1')) {
+      const idx = sheetsQueue.findIndex((q) => q.id === params[0]);
+      if (idx !== -1) sheetsQueue.splice(idx, 1);
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (normalized.startsWith('INSERT INTO sheets_sync_queue')) {
+      const [expense_id, action, payloadJson, last_error] = params;
+      sheetsQueue.push({
+        id: nextQueueId++,
+        expense_id,
+        action,
+        payload: JSON.parse(payloadJson),
+        attempts: 1,
+        last_error,
+      });
+      return { rows: [{ id: nextQueueId - 1 }], rowCount: 1 };
+    }
+
+    if (normalized.includes('FROM sheets_sync_queue') && !normalized.startsWith('SELECT COUNT')) {
+      return { rows: [...sheetsQueue], rowCount: sheetsQueue.length };
+    }
+
+    if (normalized.startsWith('UPDATE sheets_sync_queue SET')) {
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (normalized.startsWith('UPDATE expenses SET sheets_sync_status')) {
+      const statusMatch = normalized.match(/sheets_sync_status = '([^']+)'/);
+      if (statusMatch) {
+        const st = statusMatch[1];
+        const targetId = params[params.length - 1];
+        const row = expenses.find((r) => String(r.id) === String(targetId));
+        if (row) row.sheetsSyncStatus = st;
+      }
+      return { rows: [], rowCount: 1 };
     }
 
     if (normalized.startsWith('UPDATE users SET role = $1, active = $2')) {
@@ -651,4 +749,229 @@ test('receipt OCR parser extracts INR totals, dates, vendors, payment types, and
   assert.equal(scanData.amount, 4720);
   assert.equal(scanData.vendor, 'SRI LAKSHMI HARDWARE');
   assert.equal(scanData.paymentType, 'UPI');
+});
+
+test('password reset rejects missing email delivery, enforces single-use rate-limited reset tokens, and allows new password login', async (t) => {
+  // 1. Missing email delivery must return 503 (never fake success)
+  const noSmtpPool = createMockPool();
+  const noSmtpApp = createApp(noSmtpPool, { jwtSecret: 'test-jwt-secret-key' });
+  const noSmtpServer = await new Promise((resolve) => {
+    const s = noSmtpApp.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  t.after(() => noSmtpServer.close());
+  const noSmtpBase = `http://127.0.0.1:${noSmtpServer.address().port}/api`;
+  const missingMailRes = await fetch(`${noSmtpBase}/auth/forgot-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'user@rsr.com' }),
+  });
+  assert.equal(missingMailRes.status, 503);
+  const missingJson = await missingMailRes.json();
+  assert.equal(missingJson.configured, false);
+
+  // 2. Configured SMTP delivers single-use token, invalidates old token, resets password, blocks reuse & excess rate
+  const sentEmails = [];
+  const pool = createMockPool();
+  const app = createApp(pool, {
+    jwtSecret: 'test-jwt-secret-key',
+    forgotLimit: 3,
+    sendResetEmail: async (payload) => {
+      sentEmails.push(payload);
+    },
+  });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}/api`;
+
+  await fetch(`${base}/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Reset User', email: 'reset@rsr.com', password: 'oldpassword1' }),
+  });
+
+  // First token
+  const f1 = await fetch(`${base}/auth/forgot-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'reset@rsr.com' }),
+  });
+  assert.equal(f1.status, 200);
+  const firstToken = sentEmails[0].token;
+
+  // Second request invalidates first token
+  const f2 = await fetch(`${base}/auth/forgot-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'reset@rsr.com' }),
+  });
+  assert.equal(f2.status, 200);
+  const secondToken = sentEmails[1].token;
+  assert.notEqual(firstToken, secondToken);
+
+  // Unknown email returns same 200 generic message without disclosing existence
+  const fUnknown = await fetch(`${base}/auth/forgot-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'nobody@rsr.com' }),
+  });
+  assert.equal(fUnknown.status, 200);
+  assert.equal(sentEmails.length, 2);
+
+  // Rate limit hit on 4th request
+  const f4 = await fetch(`${base}/auth/forgot-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'reset@rsr.com' }),
+  });
+  assert.equal(f4.status, 429);
+
+  // First (superseded) token must fail
+  const staleRes = await fetch(`${base}/auth/reset-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: firstToken, newPassword: 'newpassword123' }),
+  });
+  assert.equal(staleRes.status, 400);
+
+  // Valid latest token updates password
+  const resetRes = await fetch(`${base}/auth/reset-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: secondToken, newPassword: 'newpassword123' }),
+  });
+  assert.equal(resetRes.status, 200);
+
+  // Token cannot be reused
+  const reuseRes = await fetch(`${base}/auth/reset-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: secondToken, newPassword: 'anotherpass123' }),
+  });
+  assert.equal(reuseRes.status, 400);
+
+  // Old password fails, new password succeeds
+  const oldLogin = await fetch(`${base}/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'reset@rsr.com', password: 'oldpassword1' }),
+  });
+  assert.equal(oldLogin.status, 401);
+  const newLogin = await fetch(`${base}/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'reset@rsr.com', password: 'newpassword123' }),
+  });
+  assert.equal(newLogin.status, 200);
+});
+
+test('authenticated Socket.IO broadcasts shared expenses in real time and Google Sheets outage queues pending sync for retry', async (t) => {
+  const { io: ioClient } = require(require.resolve('../../mobile/node_modules/socket.io-client'));
+  const express = require('express');
+  let sheetsUp = false;
+  const syncedPayloads = [];
+
+  const hookApp = express();
+  hookApp.use(express.json());
+  hookApp.post('/', (req, res) => {
+    if (!sheetsUp) return res.status(503).json({ ok: false, error: 'Sheets temporary outage' });
+    syncedPayloads.push(req.body);
+    res.json({ ok: true });
+  });
+  const hookServer = await new Promise((resolve) => {
+    const s = hookApp.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  process.env.GOOGLE_SHEETS_WEBHOOK_URL = `http://127.0.0.1:${hookServer.address().port}/`;
+
+  const pool = createMockPool();
+  const app = createApp(pool, { jwtSecret: 'test-jwt-secret-key' });
+  const http = require('node:http');
+  const httpServer = http.createServer(app);
+  const ioServer = app.attachSocket(httpServer);
+  await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+
+  const origin = `http://127.0.0.1:${httpServer.address().port}`;
+  const base = `${origin}/api`;
+
+  const adminReg = await fetch(`${base}/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Admin', email: 'admin@rsr.com', password: 'password123' }),
+  });
+  const adminSession = await adminReg.json();
+
+  const empReg = await fetch(`${base}/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Employee A', email: 'empa@rsr.com', password: 'password123' }),
+  });
+  const empSession = await empReg.json();
+
+  // Unauthenticated socket rejected
+  const unauthSocket = ioClient(origin, { transports: ['websocket'], reconnection: false });
+  const unauthErr = await new Promise((resolve) => {
+    unauthSocket.on('connect_error', (e) => resolve(e.message));
+  });
+  assert.match(unauthErr, /Authentication/i);
+  unauthSocket.close();
+
+  // Admin connects to real-time workspace socket
+  const adminSocket = ioClient(origin, {
+    auth: { token: adminSession.token },
+    transports: ['websocket'],
+    reconnection: false,
+  });
+  await new Promise((resolve) => adminSocket.on('connect', resolve));
+
+  t.after(() => {
+    process.env.GOOGLE_SHEETS_WEBHOOK_URL = '';
+    adminSocket.close();
+    ioServer.close();
+    httpServer.close();
+    hookServer.close();
+  });
+
+  const receivedPromise = new Promise((resolve) => {
+    adminSocket.once('expense:created', (payload) => resolve(payload));
+  });
+
+  // Employee A creates expense while Google Sheets is temporarily down
+  const createRes = await fetch(`${base}/expenses`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${empSession.token}` },
+    body: JSON.stringify({
+      project: 'J403',
+      amount: 1850,
+      date: '2026-12-23',
+      paymentType: 'UPI',
+      category: 'Materials/Labour',
+      paidBy: 'Employee A',
+      paidFor: 'Wiring',
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  const created = await createRes.json();
+  assert.equal(created.sheetsSyncStatus, 'pending');
+
+  const rtEvent = await receivedPromise;
+  assert.equal(rtEvent.expense.project, 'J403');
+  assert.equal(rtEvent.expense.amount, 1850);
+
+  // Health reports 1 pending sync
+  const h1 = await (await fetch(`${base}/health`)).json();
+  assert.equal(h1.googleSheets.pendingCount, 1);
+
+  // Recover Google Sheets & trigger retry
+  sheetsUp = true;
+  const retryRes = await fetch(`${base}/sheets/retry`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminSession.token}` },
+  });
+  assert.equal(retryRes.status, 200);
+  const retryJson = await retryRes.json();
+  assert.equal(retryJson.succeeded, 1);
+  assert.equal(retryJson.remaining, 0);
+  assert.equal(syncedPayloads[0].action, 'upsert');
+  assert.equal(syncedPayloads[0].expense.amount, 1850);
 });

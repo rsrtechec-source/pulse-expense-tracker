@@ -180,4 +180,21 @@ test('filterAndSortExpenses filters by search, project, category, paymentType, d
   });
   assert.equal(byCreator.length, 1);
   assert.equal(byCreator[0].id, 2);
+
+  // Secondary sorting by createdAt DESC when expense date ties
+  const tiedSameDate: Expense[] = [
+    { ...SAMPLE_EXPENSES[0], id: 101, date: '2026-12-20', createdAt: '2026-12-20T09:00:00.000Z' },
+    { ...SAMPLE_EXPENSES[0], id: 102, date: '2026-12-20', createdAt: '2026-12-20T14:30:00.000Z' },
+  ];
+  const sortedNewest = filterAndSortExpenses(tiedSameDate, {
+    search: '',
+    project: 'All',
+    category: 'All',
+    paymentType: 'All',
+    fromDate: '',
+    toDate: '',
+    sort: 'newest',
+  });
+  assert.equal(sortedNewest[0].id, 102);
+  assert.equal(sortedNewest[1].id, 101);
 });

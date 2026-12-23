@@ -2,7 +2,7 @@ export type SortOrder = 'newest' | 'oldest' | 'highest' | 'lowest';
 export type TrendGranularity = 'auto' | 'daily' | 'weekly' | 'monthly';
 export type UserFilterScope = 'paidBy' | 'consolidated' | 'createdBy';
 
-export type UserRole = 'admin' | 'employee';
+export type UserRole = 'admin' | 'manager' | 'employee' | 'customer';
 
 export type User = {
   id: string | number;
@@ -35,6 +35,8 @@ export type Expense = {
   createdByName?: string | null;
   createdByEmail?: string | null;
   archivedAt?: string | null;
+  sheetsSyncStatus?: 'synced' | 'pending' | 'failed' | 'not_configured';
+  sheetsSyncError?: string;
   createdAt?: string;
   updatedAt?: string;
 };
@@ -156,8 +158,11 @@ export type HealthResponse = {
   database: string;
   storage?: string;
   auth?: string;
+  realtime?: string;
+  emailConfigured?: boolean;
   googleSheets?: {
     configured: boolean;
+    pendingCount?: number;
     lastSuccessAt: string | null;
     lastError: string | null;
   };

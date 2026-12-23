@@ -1,7 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -14,46 +13,56 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
-import { api, getActiveApiUrl, setCustomApiUrl, setStorageMode } from '../api';
+import * as Linking from 'expo-linking';
+import { api } from '../api';
 import type { AuthSession } from '../types';
+
+type AuthMode = 'login' | 'register' | 'forgot' | 'reset';
 
 export function AuthScreen({
   onAuthenticated,
-  onSwitchToOffline,
 }: {
   onAuthenticated: (session: AuthSession) => void;
-  onSwitchToOffline: () => void;
 }) {
-  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [mode, setMode] = useState<AuthMode>('login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [resetToken, setResetToken] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [infoMessage, setInfoMessage] = useState('');
 
-  const [serverOpen, setServerOpen] = useState(false);
-  const [serverUrlInput, setServerUrlInput] = useState(getActiveApiUrl());
-  const [savingUrl, setSavingUrl] = useState(false);
+  const incomingUrl = Linking.useURL();
 
-  const handleSaveServerUrl = async () => {
-    setSavingUrl(true);
-    setError('');
+  useEffect(() => {
+    if (!incomingUrl) return;
     try {
-      const updated = await setCustomApiUrl(serverUrlInput);
-      setServerUrlInput(updated);
-      await api.health();
-      Alert.alert('Server connected', `Connected to ${updated}`);
-      setServerOpen(false);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to reach server URL.');
-    } finally {
-      setSavingUrl(false);
+      const parsed = Linking.parse(incomingUrl);
+      const tokenParam = parsed?.queryParams?.token;
+      if (typeof tokenParam === 'string' && tokenParam.trim()) {
+        setResetToken(tokenParam.trim());
+        setMode('reset');
+        setError('');
+        setInfoMessage('Reset token loaded from email link. Enter your new password below.');
+      }
+    } catch {
+      // Ignore unrelated deep links
     }
+  }, [incomingUrl]);
+
+  const switchMode = (nextMode: AuthMode) => {
+    setMode(nextMode);
+    setError('');
+    setInfoMessage('');
   };
 
   const handleSubmit = async () => {
     if (submitting) return;
     setError('');
+    setInfoMessage('');
 
     const cleanEmail = email.trim().toLowerCase();
     if (mode === 'register' && !name.trim()) {
@@ -61,7 +70,7 @@ export function AuthScreen({
       return;
     }
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setError('Enter a valid email address.');
+      setError('Enter a valid registered email address.');
       return;
     }
     if (password.length < 6) {
@@ -83,9 +92,61 @@ export function AuthScreen({
     }
   };
 
-  const handleUseOffline = async () => {
-    await setStorageMode('local');
-    onSwitchToOffline();
+  const handleForgotPassword = async () => {
+    if (submitting) return;
+    setError('');
+    setInfoMessage('');
+
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('Enter a valid registered email address.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await api.forgotPassword(cleanEmail);
+      setInfoMessage(res.message);
+      setMode('reset');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to process password reset request.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleResetPassword = async () => {
+    if (submitting) return;
+    setError('');
+    setInfoMessage('');
+
+    if (!resetToken.trim() || resetToken.trim().length < 16) {
+      setError('Paste the single-use reset token from your email.');
+      return;
+    }
+    if (newPassword.length < 6) {
+      setError('New password must be at least 6 characters long.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await api.resetPassword(resetToken.trim(), newPassword);
+      setPassword('');
+      setResetToken('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setMode('login');
+      setInfoMessage(res.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reset password.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -96,35 +157,44 @@ export function AuthScreen({
             <View style={styles.logoBox}>
               <Ionicons name="wallet" size={26} color="#5145C8" />
             </View>
-            <Text style={styles.brand}>PULSE</Text>
-            <Text style={styles.brandSub}>SMART EXPENSE TRACKER · RSR TECHNOLOGIES</Text>
-            <Text style={styles.heroTitle}>Multi-User Team Sign In</Text>
+            <Text style={styles.brand}>EXPENSE TRACKER</Text>
+            <Text style={styles.brandSub}>SHARED COMPANY WORKSPACE</Text>
+            <Text style={styles.heroTitle}>
+              {mode === 'forgot'
+                ? 'Forgot Password'
+                : mode === 'reset'
+                  ? 'Reset Your Password'
+                  : 'Team Account Sign In'}
+            </Text>
             <Text style={styles.heroDesc}>
-              Sign in to sync expenses, receipts, and Google Sheets across your team.
+              {mode === 'forgot' || mode === 'reset'
+                ? 'Verify your registered email with a secure, expiring reset token.'
+                : 'Automatically connected to the shared company server and real-time ledger.'}
             </Text>
           </LinearGradient>
 
           <View style={styles.card}>
-            <View style={styles.tabs}>
-              <Pressable
-                onPress={() => {
-                  setMode('login');
-                  setError('');
-                }}
-                style={[styles.tab, mode === 'login' && styles.tabActive]}
-              >
-                <Text style={[styles.tabText, mode === 'login' && styles.tabTextActive]}>Sign In</Text>
+            {mode === 'login' || mode === 'register' ? (
+              <View style={styles.tabs}>
+                <Pressable
+                  onPress={() => switchMode('login')}
+                  style={[styles.tab, mode === 'login' && styles.tabActive]}
+                >
+                  <Text style={[styles.tabText, mode === 'login' && styles.tabTextActive]}>Sign In</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => switchMode('register')}
+                  style={[styles.tab, mode === 'register' && styles.tabActive]}
+                >
+                  <Text style={[styles.tabText, mode === 'register' && styles.tabTextActive]}>Create Account</Text>
+                </Pressable>
+              </View>
+            ) : (
+              <Pressable onPress={() => switchMode('login')} style={styles.backLinkRow}>
+                <Ionicons name="arrow-back" size={16} color="#5145C8" />
+                <Text style={styles.backLinkText}>Back to Sign In</Text>
               </Pressable>
-              <Pressable
-                onPress={() => {
-                  setMode('register');
-                  setError('');
-                }}
-                style={[styles.tab, mode === 'register' && styles.tabActive]}
-              >
-                <Text style={[styles.tabText, mode === 'register' && styles.tabTextActive]}>Create Account</Text>
-              </Pressable>
-            </View>
+            )}
 
             {error ? (
               <View style={styles.errorBox}>
@@ -133,100 +203,176 @@ export function AuthScreen({
               </View>
             ) : null}
 
-            {mode === 'register' ? (
-              <View style={styles.field}>
-                <Text style={styles.label}>Full Name</Text>
-                <TextInput
-                  value={name}
-                  onChangeText={setName}
-                  placeholder="e.g. Harish Kumar"
-                  placeholderTextColor="#9AA1B2"
-                  style={styles.input}
-                />
+            {infoMessage ? (
+              <View style={styles.infoBox}>
+                <Ionicons name="checkmark-circle" size={18} color="#14805C" />
+                <Text style={styles.infoText}>{infoMessage}</Text>
               </View>
             ) : null}
 
-            <View style={styles.field}>
-              <Text style={styles.label}>Work Email</Text>
-              <TextInput
-                value={email}
-                onChangeText={setEmail}
-                keyboardType="email-address"
-                autoCapitalize="none"
-                autoCorrect={false}
-                placeholder="name@rsrtechnologies.com"
-                placeholderTextColor="#9AA1B2"
-                style={styles.input}
-              />
-            </View>
+            {mode === 'forgot' ? (
+              <>
+                <View style={styles.field}>
+                  <Text style={styles.label}>Registered Email Address</Text>
+                  <TextInput
+                    value={email}
+                    onChangeText={setEmail}
+                    keyboardType="email-address"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    placeholder="name@company.com"
+                    placeholderTextColor="#9AA1B2"
+                    style={styles.input}
+                  />
+                </View>
 
-            <View style={styles.field}>
-              <Text style={styles.label}>Password</Text>
-              <TextInput
-                value={password}
-                onChangeText={setPassword}
-                secureTextEntry
-                placeholder="Minimum 6 characters"
-                placeholderTextColor="#9AA1B2"
-                style={styles.input}
-              />
-            </View>
-
-            {mode === 'register' ? (
-              <Text style={styles.roleHint}>
-                First registered account on a new server becomes Admin; subsequent accounts start as Employees.
-              </Text>
-            ) : null}
-
-            <Pressable
-              onPress={handleSubmit}
-              disabled={submitting}
-              style={[styles.submitBtn, submitting && { opacity: 0.7 }]}
-            >
-              {submitting ? (
-                <ActivityIndicator color="#FFFFFF" />
-              ) : (
-                <>
-                  <Ionicons name={mode === 'login' ? 'log-in-outline' : 'person-add-outline'} size={20} color="#FFFFFF" />
-                  <Text style={styles.submitText}>{mode === 'login' ? 'Sign In' : 'Create Account'}</Text>
-                </>
-              )}
-            </Pressable>
-          </View>
-
-          <View style={styles.serverCard}>
-            <Pressable onPress={() => setServerOpen((v) => !v)} style={styles.serverHeader}>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.serverTitle}>Backend Server URL</Text>
-                <Text style={styles.serverUrl} numberOfLines={1}>
-                  {getActiveApiUrl()}
-                </Text>
-              </View>
-              <Text style={styles.serverToggle}>{serverOpen ? 'Hide' : 'Change'}</Text>
-            </Pressable>
-
-            {serverOpen ? (
-              <View style={styles.serverEditor}>
-                <TextInput
-                  value={serverUrlInput}
-                  onChangeText={setServerUrlInput}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  placeholder="https://your-pulse-api.onrender.com/api"
-                  placeholderTextColor="#9AA1B2"
-                  style={styles.input}
-                />
-                <Pressable onPress={handleSaveServerUrl} disabled={savingUrl} style={styles.testBtn}>
-                  <Text style={styles.testBtnText}>{savingUrl ? 'Connecting...' : 'Save & Test Server'}</Text>
+                <Pressable
+                  onPress={handleForgotPassword}
+                  disabled={submitting}
+                  style={[styles.submitBtn, submitting && { opacity: 0.7 }]}
+                >
+                  {submitting ? (
+                    <ActivityIndicator color="#FFFFFF" />
+                  ) : (
+                    <>
+                      <Ionicons name="mail-outline" size={20} color="#FFFFFF" />
+                      <Text style={styles.submitText}>SEND RESET LINK</Text>
+                    </>
+                  )}
                 </Pressable>
-              </View>
-            ) : null}
-          </View>
 
-          <Pressable onPress={handleUseOffline} style={styles.offlineBtn}>
-            <Ionicons name="phone-portrait-outline" size={17} color="#5145C8" />
-            <Text style={styles.offlineText}>Continue Offline (On-Device SQLite Only)</Text>
-          </Pressable>
+                <Pressable onPress={() => switchMode('reset')} style={styles.forgotLinkBtn}>
+                  <Text style={styles.forgotLinkText}>Already have a reset token? Enter it here</Text>
+                </Pressable>
+              </>
+            ) : mode === 'reset' ? (
+              <>
+                <View style={styles.field}>
+                  <Text style={styles.label}>Reset Token</Text>
+                  <TextInput
+                    value={resetToken}
+                    onChangeText={setResetToken}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    placeholder="Paste single-use token from email"
+                    placeholderTextColor="#9AA1B2"
+                    style={styles.input}
+                  />
+                </View>
+
+                <View style={styles.field}>
+                  <Text style={styles.label}>New Password</Text>
+                  <TextInput
+                    value={newPassword}
+                    onChangeText={setNewPassword}
+                    secureTextEntry
+                    placeholder="Minimum 6 characters"
+                    placeholderTextColor="#9AA1B2"
+                    style={styles.input}
+                  />
+                </View>
+
+                <View style={styles.field}>
+                  <Text style={styles.label}>Confirm New Password</Text>
+                  <TextInput
+                    value={confirmPassword}
+                    onChangeText={setConfirmPassword}
+                    secureTextEntry
+                    placeholder="Re-enter new password"
+                    placeholderTextColor="#9AA1B2"
+                    style={styles.input}
+                  />
+                </View>
+
+                <Pressable
+                  onPress={handleResetPassword}
+                  disabled={submitting}
+                  style={[styles.submitBtn, submitting && { opacity: 0.7 }]}
+                >
+                  {submitting ? (
+                    <ActivityIndicator color="#FFFFFF" />
+                  ) : (
+                    <>
+                      <Ionicons name="key-outline" size={20} color="#FFFFFF" />
+                      <Text style={styles.submitText}>UPDATE PASSWORD</Text>
+                    </>
+                  )}
+                </Pressable>
+              </>
+            ) : (
+              <>
+                {mode === 'register' ? (
+                  <View style={styles.field}>
+                    <Text style={styles.label}>Full Name</Text>
+                    <TextInput
+                      value={name}
+                      onChangeText={setName}
+                      placeholder="e.g. Harish Kumar"
+                      placeholderTextColor="#9AA1B2"
+                      style={styles.input}
+                    />
+                  </View>
+                ) : null}
+
+                <View style={styles.field}>
+                  <Text style={styles.label}>Email Address</Text>
+                  <TextInput
+                    value={email}
+                    onChangeText={setEmail}
+                    keyboardType="email-address"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    placeholder="name@company.com"
+                    placeholderTextColor="#9AA1B2"
+                    style={styles.input}
+                  />
+                </View>
+
+                <View style={styles.field}>
+                  <Text style={styles.label}>Password</Text>
+                  <TextInput
+                    value={password}
+                    onChangeText={setPassword}
+                    secureTextEntry
+                    placeholder="Minimum 6 characters"
+                    placeholderTextColor="#9AA1B2"
+                    style={styles.input}
+                  />
+                </View>
+
+                {mode === 'register' ? (
+                  <Text style={styles.roleHint}>
+                    New accounts are automatically activated inside the shared company workspace.
+                  </Text>
+                ) : null}
+
+                <Pressable
+                  onPress={handleSubmit}
+                  disabled={submitting}
+                  style={[styles.submitBtn, submitting && { opacity: 0.7 }]}
+                >
+                  {submitting ? (
+                    <ActivityIndicator color="#FFFFFF" />
+                  ) : (
+                    <>
+                      <Ionicons
+                        name={mode === 'login' ? 'log-in-outline' : 'person-add-outline'}
+                        size={20}
+                        color="#FFFFFF"
+                      />
+                      <Text style={styles.submitText}>{mode === 'login' ? 'LOGIN' : 'CREATE ACCOUNT'}</Text>
+                    </>
+                  )}
+                </Pressable>
+
+                {mode === 'login' ? (
+                  <Pressable onPress={() => switchMode('forgot')} style={styles.forgotLinkBtn}>
+                    <Text style={styles.forgotLinkText}>Forgot Password?</Text>
+                  </Pressable>
+                ) : null}
+              </>
+            )}
+          </View>
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -253,8 +399,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginBottom: 10,
   },
-  brand: { color: '#FFFFFF', fontSize: 22, fontWeight: '900', letterSpacing: 3 },
-  brandSub: { color: '#D8D5FF', fontSize: 10, fontWeight: '800', letterSpacing: 0.8, marginTop: 3 },
+  brand: { color: '#FFFFFF', fontSize: 22, fontWeight: '900', letterSpacing: 2 },
+  brandSub: { color: '#D8D5FF', fontSize: 10, fontWeight: '800', letterSpacing: 0.9, marginTop: 3 },
   heroTitle: { color: '#FFFFFF', fontSize: 20, fontWeight: '800', marginTop: 18 },
   heroDesc: { color: '#E0DEFF', fontSize: 12, textAlign: 'center', marginTop: 6, lineHeight: 17 },
   card: {
@@ -275,6 +421,8 @@ const styles = StyleSheet.create({
   tabActive: { backgroundColor: '#FFFFFF', shadowColor: '#000', shadowOpacity: 0.06, shadowRadius: 4, elevation: 1 },
   tabText: { color: '#6E748B', fontSize: 13, fontWeight: '700' },
   tabTextActive: { color: '#5145C8', fontWeight: '800' },
+  backLinkRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 14 },
+  backLinkText: { color: '#5145C8', fontSize: 13, fontWeight: '800' },
   errorBox: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -287,6 +435,18 @@ const styles = StyleSheet.create({
     marginBottom: 14,
   },
   errorText: { color: '#991B1B', fontSize: 12, fontWeight: '600', flex: 1 },
+  infoBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#ECFDF5',
+    borderColor: '#A7F3D0',
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 10,
+    marginBottom: 14,
+  },
+  infoText: { color: '#065F46', fontSize: 12, fontWeight: '600', flex: 1 },
   field: { marginBottom: 14 },
   label: { color: '#393B54', fontSize: 12, fontWeight: '800', marginBottom: 6 },
   input: {
@@ -310,36 +470,11 @@ const styles = StyleSheet.create({
     gap: 8,
     marginTop: 4,
   },
-  submitText: { color: '#FFFFFF', fontSize: 15, fontWeight: '800' },
-  serverCard: {
-    backgroundColor: '#FFFFFF',
-    marginHorizontal: 16,
-    marginTop: 14,
-    borderRadius: 16,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: '#E9ECF5',
-  },
-  serverHeader: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  serverTitle: { color: '#211F3D', fontSize: 13, fontWeight: '800' },
-  serverUrl: { color: '#6E748B', fontSize: 11, marginTop: 2 },
-  serverToggle: { color: '#5145C8', fontSize: 12, fontWeight: '800' },
-  serverEditor: { marginTop: 12, gap: 10 },
-  testBtn: {
-    minHeight: 42,
-    backgroundColor: '#F0EEFF',
-    borderRadius: 10,
+  submitText: { color: '#FFFFFF', fontSize: 15, fontWeight: '800', letterSpacing: 0.4 },
+  forgotLinkBtn: {
     alignItems: 'center',
-    justifyContent: 'center',
+    paddingVertical: 12,
+    marginTop: 4,
   },
-  testBtnText: { color: '#5145C8', fontSize: 13, fontWeight: '800' },
-  offlineBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    marginTop: 18,
-    paddingVertical: 10,
-  },
-  offlineText: { color: '#5145C8', fontSize: 13, fontWeight: '800' },
+  forgotLinkText: { color: '#5145C8', fontSize: 13, fontWeight: '700' },
 });

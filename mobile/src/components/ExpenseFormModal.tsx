@@ -16,7 +16,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
-import { api, getActiveStorageMode, getReceiptImageSource, resolveReceiptUrl, validateReceiptAsset } from '../api';
+import { api, getReceiptImageSource, resolveReceiptUrl, validateReceiptAsset } from '../api';
 import {
   CATEGORIES,
   PAYMENT_TYPES,
@@ -89,7 +89,9 @@ export function ExpenseFormModal({
   const [saving, setSaving] = useState(false);
   const [uploadingReceipt, setUploadingReceipt] = useState(false);
   const [scanningReceipt, setScanningReceipt] = useState(false);
-  const [scanNote, setScanNote] = useState<{ tone: 'success' | 'info'; text: string } | null>(null);
+  const [detectedScanAmount, setDetectedScanAmount] = useState<number | null>(null);
+  const [ocrAmountConfirmed, setOcrAmountConfirmed] = useState(false);
+  const [scanNote, setScanNote] = useState<{ tone: 'success' | 'warn' | 'info'; text: string } | null>(null);
   const [dateModalOpen, setDateModalOpen] = useState(false);
   const [picker, setPicker] = useState<{
     title: string;
@@ -135,12 +137,21 @@ export function ExpenseFormModal({
     setSaving(false);
     setUploadingReceipt(false);
     setScanningReceipt(false);
+    setDetectedScanAmount(null);
+    setOcrAmountConfirmed(false);
     setScanNote(null);
     submitLockRef.current = false;
   }, [visible, editing, defaultProject, defaultPaidBy]);
 
   const setField = (key: keyof FormState, value: string) => {
     setForm((cur) => ({ ...cur, [key]: value }));
+    if (key === 'amount' && detectedScanAmount !== null) {
+      setOcrAmountConfirmed(true);
+      setScanNote({
+        tone: 'success',
+        text: `Amount manually verified/corrected (detected ₹${detectedScanAmount.toLocaleString('en-IN')}).`,
+      });
+    }
     if (key in errors) {
       setErrors((cur) => ({ ...cur, [key]: undefined }));
     }
@@ -149,6 +160,8 @@ export function ExpenseFormModal({
   const scanReceiptAsset = async (asset: ImagePicker.ImagePickerAsset) => {
     setScanningReceipt(true);
     setScanNote(null);
+    setDetectedScanAmount(null);
+    setOcrAmountConfirmed(false);
     try {
       const result = await api.scanReceipt(
         asset.uri,
@@ -157,6 +170,8 @@ export function ExpenseFormModal({
       );
       if (result.amount && result.amount > 0) {
         const nextAmount = String(result.amount);
+        setDetectedScanAmount(result.amount);
+        setOcrAmountConfirmed(false);
         setForm((cur) => ({
           ...cur,
           amount: nextAmount,
@@ -170,8 +185,8 @@ export function ExpenseFormModal({
         if (result.vendor) extras.push(result.vendor);
         if (result.date) extras.push(result.date);
         setScanNote({
-          tone: 'success',
-          text: `Detected ${extras.join(' · ')} (${result.confidence} match). Verify before saving.`,
+          tone: 'warn',
+          text: `OCR detected ${extras.join(' · ')} (${result.confidence} match). Tap Confirm Amount or edit manually before saving.`,
         });
       } else {
         setScanNote({
@@ -237,6 +252,8 @@ export function ExpenseFormModal({
     if (!form.project.trim()) nextErrors.project = 'Project name is required.';
     if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
       nextErrors.amount = 'Enter a valid amount greater than ₹0.';
+    } else if (detectedScanAmount !== null && !ocrAmountConfirmed) {
+      nextErrors.amount = 'Please review and confirm (or manually edit) the OCR-detected receipt amount before saving.';
     }
     if (!isValidDateString(form.date)) {
       nextErrors.date = 'Select a valid expense date (YYYY-MM-DD).';
@@ -276,7 +293,6 @@ export function ExpenseFormModal({
       }
 
       if (
-        getActiveStorageMode() === 'server' &&
         receiptUrl &&
         /^(file|content|ph|assets-library):/i.test(receiptUrl)
       ) {
@@ -328,7 +344,7 @@ export function ExpenseFormModal({
           <View style={{ flex: 1 }}>
             <Text style={styles.title}>{editing ? 'Edit Expense' : 'Add New Expense'}</Text>
             <Text style={styles.subtitle}>
-              {editing ? `Updating record #${editing.id}` : 'Record a business transaction for RSR Technologies'}
+              {editing ? `Updating record #${editing.id}` : 'Record a shared company expense transaction'}
             </Text>
           </View>
           <View style={{ width: 38 }} />
@@ -516,15 +532,63 @@ export function ExpenseFormModal({
                       <Text style={styles.scanTextInfo}>Reading amount from receipt...</Text>
                     </View>
                   ) : scanNote ? (
-                    <View style={scanNote.tone === 'success' ? styles.scanBannerOk : styles.scanBannerInfo}>
+                    <View
+                      style={
+                        scanNote.tone === 'success'
+                          ? styles.scanBannerOk
+                          : scanNote.tone === 'warn'
+                            ? styles.scanBannerWarn
+                            : styles.scanBannerInfo
+                      }
+                    >
                       <Ionicons
-                        name={scanNote.tone === 'success' ? 'sparkles' : 'information-circle-outline'}
-                        size={15}
-                        color={scanNote.tone === 'success' ? '#14805C' : '#5145C8'}
+                        name={
+                          scanNote.tone === 'success'
+                            ? 'checkmark-circle'
+                            : scanNote.tone === 'warn'
+                              ? 'alert-circle-outline'
+                              : 'information-circle-outline'
+                        }
+                        size={16}
+                        color={
+                          scanNote.tone === 'success'
+                            ? '#14805C'
+                            : scanNote.tone === 'warn'
+                              ? '#B45309'
+                              : '#5145C8'
+                        }
                       />
-                      <Text style={scanNote.tone === 'success' ? styles.scanTextOk : styles.scanTextInfo}>
-                        {scanNote.text}
-                      </Text>
+                      <View style={{ flex: 1 }}>
+                        <Text
+                          style={
+                            scanNote.tone === 'success'
+                              ? styles.scanTextOk
+                              : scanNote.tone === 'warn'
+                                ? styles.scanTextWarn
+                                : styles.scanTextInfo
+                          }
+                        >
+                          {scanNote.text}
+                        </Text>
+                        {detectedScanAmount !== null && !ocrAmountConfirmed ? (
+                          <Pressable
+                            onPress={() => {
+                              setOcrAmountConfirmed(true);
+                              setErrors((cur) => ({ ...cur, amount: undefined }));
+                              setScanNote({
+                                tone: 'success',
+                                text: `Confirmed ₹${Number(form.amount || detectedScanAmount).toLocaleString('en-IN')} from receipt.`,
+                              });
+                            }}
+                            style={styles.confirmOcrBtn}
+                          >
+                            <Ionicons name="checkmark" size={14} color="#FFFFFF" />
+                            <Text style={styles.confirmOcrText}>
+                              Confirm Amount (₹{Number(form.amount || detectedScanAmount).toLocaleString('en-IN')})
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
                     </View>
                   ) : null}
                   <View style={styles.previewFooter}>
@@ -545,6 +609,8 @@ export function ExpenseFormModal({
                       <Pressable
                         onPress={() => {
                           setReceiptLocal(null);
+                          setDetectedScanAmount(null);
+                          setOcrAmountConfirmed(false);
                           setScanNote(null);
                           setField('receipt', '');
                         }}
@@ -558,9 +624,7 @@ export function ExpenseFormModal({
                 </View>
               ) : (
                 <Text style={styles.helperText}>
-                  {getActiveStorageMode() === 'local'
-                    ? 'Optional: Attach a receipt photo (JPG, PNG, or WEBP, max 8 MB). Saved permanently to app storage.'
-                    : 'Optional: Attach a receipt photo (JPG, PNG, or WEBP, max 8 MB). Uploaded to backend storage on save.'}
+                  Optional: Attach a receipt photo (JPG, PNG, or WEBP, max 8 MB). OCR will auto-scan the amount for review before saving.
                 </Text>
               )}
             </FormField>
@@ -586,9 +650,7 @@ export function ExpenseFormModal({
             </Pressable>
 
             <Text style={styles.footnote}>
-              {getActiveStorageMode() === 'local'
-                ? 'Fields marked * are required. Data is saved in your on-device SQLite database.'
-                : 'Fields marked * are required. Data is validated and stored in PostgreSQL via the Express API.'}
+              Fields marked * are required. Data is validated and stored in the shared PostgreSQL database.
             </Text>
           </ScrollView>
         </KeyboardAvoidingView>
@@ -726,6 +788,31 @@ const styles = StyleSheet.create({
     gap: 7,
   },
   scanTextOk: { flex: 1, color: '#065F46', fontSize: 11, fontWeight: '700', lineHeight: 16 },
+  scanBannerWarn: {
+    marginTop: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 10,
+    borderRadius: 10,
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FCD34D',
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+  scanTextWarn: { color: '#92400E', fontSize: 11, fontWeight: '700', lineHeight: 16 },
+  confirmOcrBtn: {
+    marginTop: 8,
+    alignSelf: 'flex-start',
+    backgroundColor: '#14805C',
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 9,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  confirmOcrText: { color: '#FFFFFF', fontSize: 12, fontWeight: '800' },
   scanBannerInfo: {
     marginTop: 8,
     paddingHorizontal: 10,

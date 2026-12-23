@@ -1,6 +1,8 @@
 require('dotenv').config();
 
 const express = require('express');
+const http = require('http');
+const { Server: SocketServer } = require('socket.io');
 const cors = require('cors');
 const multer = require('multer');
 const path = require('path');
@@ -9,11 +11,13 @@ const crypto = require('crypto');
 const { Pool } = require('pg');
 const { aggregateDashboard } = require('./dashboardStats');
 const { extractReceiptDetails } = require('./receiptOcr');
+const { isEmailConfigured, sendPasswordResetEmail } = require('./mailer');
 const {
   getSheetsStatus,
   syncExpenseUpsert,
   syncExpenseDelete,
   syncAllExpensesToSheets,
+  processPendingSheetsQueue,
 } = require('./sheetsSync');
 
 const PAYMENT_TYPES = ['UPI', 'CASH', 'Card', 'Credit Card', 'Debit Card', 'Bank Transfer', 'Cheque', 'Other'];
@@ -35,11 +39,30 @@ const CATEGORIES = [
   'Equipment',
   'Other',
 ];
-const USER_ROLES = new Set(['admin', 'employee']);
+const USER_ROLES = new Set(['admin', 'manager', 'employee', 'customer']);
 const ALLOWED_RECEIPT_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'application/pdf']);
 const MAX_AMOUNT = 9999999999.99;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function hashResetToken(token) {
+  return crypto.createHash('sha256').update(String(token || '')).digest('hex');
+}
+
+function createRateLimiter(maxHits, windowMs) {
+  const buckets = new Map();
+  return function checkRateLimit(key) {
+    const now = Date.now();
+    const hits = (buckets.get(key) || []).filter((ts) => now - ts < windowMs);
+    if (hits.length >= maxHits) {
+      buckets.set(key, hits);
+      return false;
+    }
+    hits.push(now);
+    buckets.set(key, hits);
+    return true;
+  };
+}
 
 function isValidCalendarDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
@@ -245,6 +268,8 @@ const selectFields = `
   u.name AS "createdByName",
   u.email AS "createdByEmail",
   e.archived_at AS "archivedAt",
+  e.sheets_sync_status AS "sheetsSyncStatus",
+  e.sheets_sync_error AS "sheetsSyncError",
   e.created_at AS "createdAt",
   e.updated_at AS "updatedAt"
 `;
@@ -339,10 +364,10 @@ function buildExpenseFilterWhere(query = {}) {
   }
 
   const sortMap = {
-    newest: 'e.expense_date DESC, e.id DESC',
-    oldest: 'e.expense_date ASC, e.id ASC',
-    highest: 'e.amount DESC, e.expense_date DESC, e.id DESC',
-    lowest: 'e.amount ASC, e.expense_date DESC, e.id DESC',
+    newest: 'e.expense_date DESC, e.created_at DESC, e.id DESC',
+    oldest: 'e.expense_date ASC, e.created_at ASC, e.id ASC',
+    highest: 'e.amount DESC, e.expense_date DESC, e.created_at DESC, e.id DESC',
+    lowest: 'e.amount ASC, e.expense_date DESC, e.created_at DESC, e.id DESC',
   };
   const orderBy = sortMap[String(query.sort || 'newest').toLowerCase()] || sortMap.newest;
 
@@ -373,6 +398,56 @@ function createApp(pool, options = {}) {
     .map((value) => value.trim())
     .filter(Boolean);
   const receiptScanner = options.extractReceiptDetails || extractReceiptDetails;
+  const resetEmailSender = options.sendResetEmail || (isEmailConfigured() ? sendPasswordResetEmail : null);
+  const checkForgotRate = createRateLimiter(options.forgotLimit || 5, options.forgotWindowMs || 15 * 60 * 1000);
+  const checkResetRate = createRateLimiter(options.resetLimit || 10, options.resetWindowMs || 15 * 60 * 1000);
+
+  let ioInstance = null;
+  function broadcastWorkspaceEvent(eventName, payload) {
+    if (!ioInstance) return;
+    ioInstance.to('workspace:default').emit(eventName, payload);
+    ioInstance.to('workspace:default').emit('expense:changed', { event: eventName, ...payload });
+  }
+
+  app.attachSocket = function attachSocket(httpServer) {
+    const io = new SocketServer(httpServer, {
+      cors: {
+        origin: allowedOrigins.includes('*') ? '*' : allowedOrigins,
+        methods: ['GET', 'POST'],
+      },
+    });
+
+    io.use(async (socket, next) => {
+      try {
+        const token = String(socket.handshake.auth?.token || socket.handshake.query?.token || '').trim();
+        if (!token) return next(new Error('Authentication required.'));
+        const claims = verifyJwt(token, jwtSecret);
+        if (!claims || !claims.sub) return next(new Error('Invalid session token.'));
+        const userRes = await pool.query(
+          'SELECT id, name, email, role, active, created_at AS "createdAt" FROM users WHERE id = $1',
+          [claims.sub],
+        );
+        if (!userRes.rowCount || !userRes.rows[0].active) {
+          return next(new Error('Account unavailable or inactive.'));
+        }
+        socket.user = sanitizeUser(userRes.rows[0]);
+        next();
+      } catch (err) {
+        next(new Error(err instanceof Error ? err.message : 'Socket authentication failed.'));
+      }
+    });
+
+    io.on('connection', (socket) => {
+      socket.join('workspace:default');
+      socket.emit('workspace:connected', {
+        workspace: 'default',
+        user: socket.user,
+      });
+    });
+
+    ioInstance = io;
+    return io;
+  };
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -467,12 +542,15 @@ function createApp(pool, options = {}) {
   app.get('/api/health', async (_req, res) => {
     try {
       await pool.query('SELECT 1');
+      const sheets = await getSheetsStatus(pool);
       res.json({
         ok: true,
         database: 'connected',
         storage: 'postgres-receipts',
         auth: 'jwt',
-        googleSheets: getSheetsStatus(),
+        realtime: 'socket.io',
+        emailConfigured: Boolean(resetEmailSender),
+        googleSheets: sheets,
       });
     } catch {
       res.status(503).json({ ok: false, database: 'disconnected', error: 'Database connection failed.' });
@@ -482,14 +560,23 @@ function createApp(pool, options = {}) {
   app.post('/api/sheets/sync', requireAuth, requireAdmin, async (_req, res, next) => {
     try {
       const result = await pool.query(
-        `SELECT ${selectFields} FROM expenses e LEFT JOIN users u ON u.id = e.created_by WHERE e.archived_at IS NULL ORDER BY e.expense_date DESC, e.id DESC`,
+        `SELECT ${selectFields} FROM expenses e LEFT JOIN users u ON u.id = e.created_by WHERE e.archived_at IS NULL ORDER BY e.expense_date DESC, e.created_at DESC, e.id DESC`,
       );
-      await syncAllExpensesToSheets(result.rows);
+      await syncAllExpensesToSheets(result.rows, pool);
       res.json({ synced: true, count: result.rows.length });
     } catch (error) {
       if (error instanceof Error && error.message.includes('GOOGLE_SHEETS_WEBHOOK_URL')) {
         return res.status(400).json({ error: error.message });
       }
+      next(error);
+    }
+  });
+
+  app.post('/api/sheets/retry', requireAuth, async (_req, res, next) => {
+    try {
+      const result = await processPendingSheetsQueue(pool, { force: true });
+      res.json({ ...result, googleSheets: await getSheetsStatus(pool) });
+    } catch (error) {
       next(error);
     }
   });
@@ -573,6 +660,179 @@ function createApp(pool, options = {}) {
     res.json({ user: req.user });
   });
 
+  app.post('/api/auth/forgot-password', async (req, res, next) => {
+    try {
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      if (!EMAIL_REGEX.test(email) || email.length > 190) {
+        return res.status(400).json({ error: 'Please enter a valid registered email address.' });
+      }
+
+      const clientIp = req.ip || 'unknown';
+      if (!checkForgotRate(`ip:${clientIp}`) || !checkForgotRate(`email:${email}`)) {
+        return res.status(429).json({
+          error: 'Too many password reset requests. Please wait 15 minutes before trying again.',
+        });
+      }
+
+      if (!resetEmailSender) {
+        return res.status(503).json({
+          configured: false,
+          error:
+            'Password reset email delivery is not configured on the server. Ask your administrator to configure SMTP email delivery.',
+        });
+      }
+
+      const userRes = await pool.query(
+        'SELECT id, name, email, active FROM users WHERE email = $1',
+        [email],
+      );
+
+      if (userRes.rowCount > 0 && userRes.rows[0].active) {
+        const user = userRes.rows[0];
+        const rawToken = crypto.randomBytes(16).toString('hex');
+        const tokenHash = hashResetToken(rawToken);
+        const expiresMinutes = 15;
+        const expiresAt = new Date(Date.now() + expiresMinutes * 60 * 1000).toISOString();
+
+        // Single-use invariant: invalidate all earlier unused tokens for this user
+        await pool.query(
+          'UPDATE password_reset_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL',
+          [user.id],
+        );
+        await pool.query(
+          `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+           VALUES ($1, $2, $3)`,
+          [user.id, tokenHash, expiresAt],
+        );
+
+        const baseOrigin =
+          String(process.env.APP_RESET_BASE_URL || '').trim() || `${req.protocol}://${req.get('host')}`;
+        const resetUrl = `${baseOrigin}/api/auth/reset-password?token=${encodeURIComponent(rawToken)}`;
+        await resetEmailSender({
+          to: user.email,
+          name: user.name,
+          token: rawToken,
+          resetUrl,
+          expiresMinutes,
+        });
+      }
+
+      res.json({
+        sent: true,
+        message: 'If an active account exists for this email address, a password reset link and token have been sent.',
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/auth/reset-password', (req, res) => {
+    const token = String(req.query.token || '').trim();
+    const safeToken = token.replace(/[^a-fA-F0-9]/g, '');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!doctype html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Reset Password — Expense Tracker</title>
+<style>body{font-family:system-ui,sans-serif;background:#F5F6FB;color:#211F3D;margin:0;padding:24px;display:flex;justify-content:center}.card{background:#fff;max-width:420px;width:100%;padding:24px;border-radius:16px;border:1px solid #E5E8F4;box-shadow:0 4px 16px rgba(37,32,88,.08)}h2{margin:0 0 8px;color:#5145C8}label{display:block;font-size:12px;font-weight:700;margin:14px 0 6px}input{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #DCE0EC;font-size:14px}button{margin-top:16px;width:100%;padding:12px;background:#5145C8;color:#fff;border:0;border-radius:10px;font-weight:700;font-size:15px;cursor:pointer}.msg{margin-top:14px;font-size:13px;font-weight:600}.code{background:#F4F3FF;padding:10px;border-radius:8px;font-family:monospace;word-break:break-all;font-size:13px;margin:8px 0}</style>
+</head>
+<body><div class="card"><h2>Reset Password</h2><p style="font-size:13px;color:#6E748B">Enter a new password (minimum 6 characters) or paste this token inside the Expense Tracker app.</p>
+<div class="code">${safeToken || 'Missing token'}</div>
+<a href="pulseexpense://reset-password?token=${safeToken}" style="display:inline-block;margin:6px 0 12px;color:#5145C8;font-weight:700;font-size:13px">Open in Expense Tracker App</a>
+<form id="f"><label>New Password</label><input id="p" type="password" minlength="6" required placeholder="Minimum 6 characters"/><button type="submit">Update Password</button><div id="m" class="msg"></div></form>
+<script>document.getElementById('f').onsubmit=async(e)=>{e.preventDefault();const m=document.getElementById('m');m.textContent='Updating...';const r=await fetch('/api/auth/reset-password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:'${safeToken}',newPassword:document.getElementById('p').value})});const j=await r.json();m.style.color=r.ok?'#14805C':'#C81E1E';m.textContent=j.message||j.error||'Done';};</script>
+</div></body></html>`);
+  });
+
+  app.post('/api/auth/reset-password', async (req, res, next) => {
+    try {
+      const clientIp = req.ip || 'unknown';
+      if (!checkResetRate(`reset:${clientIp}`)) {
+        return res.status(429).json({ error: 'Too many reset attempts. Please try again later.' });
+      }
+
+      const token = String(req.body?.token || '').trim();
+      const newPassword = String(req.body?.newPassword || '');
+
+      if (!token || token.length < 16) {
+        return res.status(400).json({ error: 'A valid reset token is required.' });
+      }
+      if (newPassword.length < 6) {
+        return res.status(400).json({ error: 'New password must be at least 6 characters long.' });
+      }
+
+      const tokenHash = hashResetToken(token);
+      const tokenRes = await pool.query(
+        `SELECT id, user_id AS "userId", expires_at AS "expiresAt", used_at AS "usedAt"
+         FROM password_reset_tokens
+         WHERE token_hash = $1`,
+        [tokenHash],
+      );
+
+      if (!tokenRes.rowCount) {
+        return res.status(400).json({ error: 'Invalid or expired password reset token.' });
+      }
+
+      const record = tokenRes.rows[0];
+      if (record.usedAt || new Date(record.expiresAt).getTime() <= Date.now()) {
+        return res.status(400).json({ error: 'This password reset token has expired or already been used.' });
+      }
+
+      const passwordHash = hashPassword(newPassword);
+      await pool.query('UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2', [
+        passwordHash,
+        record.userId,
+      ]);
+      // Invalidate all reset tokens for this user once consumed
+      await pool.query('UPDATE password_reset_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL', [
+        record.userId,
+      ]);
+
+      res.json({
+        reset: true,
+        message: 'Password updated successfully. You can now sign in with your new password.',
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/users', requireAuth, requireAdmin, async (req, res, next) => {
+    try {
+      const name = String(req.body?.name || '').trim();
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      const password = String(req.body?.password || '');
+      const role = String(req.body?.role || 'employee').trim().toLowerCase();
+
+      if (!name || name.length > 120) {
+        return res.status(400).json({ error: 'Full name is required.' });
+      }
+      if (!EMAIL_REGEX.test(email) || email.length > 190) {
+        return res.status(400).json({ error: 'Please enter a valid email address.' });
+      }
+      if (password.length < 6) {
+        return res.status(400).json({ error: 'Initial password must be at least 6 characters.' });
+      }
+      if (!USER_ROLES.has(role)) {
+        return res.status(400).json({ error: 'Role must be admin, manager, employee, or customer.' });
+      }
+
+      const existing = await pool.query('SELECT id FROM users WHERE email = $1', [email]);
+      if (existing.rowCount > 0) {
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      }
+
+      const inserted = await pool.query(
+        `INSERT INTO users (name, email, password_hash, role, active)
+         VALUES ($1, $2, $3, $4, TRUE)
+         RETURNING id, name, email, role, active, created_at AS "createdAt"`,
+        [name, email, hashPassword(password), role],
+      );
+      res.status(201).json(sanitizeUser(inserted.rows[0]));
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.get('/api/users', requireAuth, requireAdmin, async (_req, res, next) => {
     try {
       const result = await pool.query(
@@ -600,7 +860,7 @@ function createApp(pool, options = {}) {
       const nextActive = req.body?.active !== undefined ? Boolean(req.body.active) : target.active;
 
       if (!USER_ROLES.has(nextRole)) {
-        return res.status(400).json({ error: 'Role must be admin or employee.' });
+        return res.status(400).json({ error: 'Role must be admin, manager, employee, or customer.' });
       }
 
       if (target.role === 'admin' && target.active && (nextRole !== 'admin' || !nextActive)) {
@@ -872,8 +1132,19 @@ function createApp(pool, options = {}) {
         [inserted.rows[0].id],
       );
       await recordAuditLog(created.rows[0].id, req.user, 'CREATE', created.rows[0]);
-      await syncExpenseUpsert(created.rows[0]);
-      res.status(201).json(created.rows[0]);
+      const syncOutcome = await syncExpenseUpsert(created.rows[0], pool);
+      const savedExpense = {
+        ...created.rows[0],
+        sheetsSyncStatus: syncOutcome.status || created.rows[0].sheetsSyncStatus || 'synced',
+        sheetsSyncError: syncOutcome.error || '',
+      };
+      broadcastWorkspaceEvent('expense:created', {
+        expense: savedExpense,
+        actorId: req.user.id,
+        actorName: req.user.name,
+        timestamp: new Date().toISOString(),
+      });
+      res.status(201).json(savedExpense);
     } catch (error) {
       next(error);
     }
@@ -920,8 +1191,19 @@ function createApp(pool, options = {}) {
         [id],
       );
       await recordAuditLog(id, req.user, 'UPDATE', updated.rows[0]);
-      await syncExpenseUpsert(updated.rows[0]);
-      res.json(updated.rows[0]);
+      const syncOutcome = await syncExpenseUpsert(updated.rows[0], pool);
+      const savedExpense = {
+        ...updated.rows[0],
+        sheetsSyncStatus: syncOutcome.status || updated.rows[0].sheetsSyncStatus || 'synced',
+        sheetsSyncError: syncOutcome.error || '',
+      };
+      broadcastWorkspaceEvent('expense:updated', {
+        expense: savedExpense,
+        actorId: req.user.id,
+        actorName: req.user.name,
+        timestamp: new Date().toISOString(),
+      });
+      res.json(savedExpense);
     } catch (error) {
       next(error);
     }
@@ -950,8 +1232,14 @@ function createApp(pool, options = {}) {
         [req.user.id, id],
       );
       await recordAuditLog(id, req.user, 'ARCHIVE', row);
-      await syncExpenseDelete(id);
-      res.json({ archived: true, id: row.id });
+      const syncOutcome = await syncExpenseDelete(id, pool);
+      broadcastWorkspaceEvent('expense:archived', {
+        id: row.id,
+        actorId: req.user.id,
+        actorName: req.user.name,
+        timestamp: new Date().toISOString(),
+      });
+      res.json({ archived: true, id: row.id, sheetsSyncStatus: syncOutcome.status || 'synced' });
     } catch (error) {
       next(error);
     }
@@ -977,8 +1265,14 @@ function createApp(pool, options = {}) {
 
       await recordAuditLog(id, req.user, 'DELETE', row);
       const result = await pool.query('DELETE FROM expenses WHERE id=$1 RETURNING id', [id]);
-      await syncExpenseDelete(result.rows[0].id);
-      res.json({ deleted: true, id: result.rows[0].id });
+      const syncOutcome = await syncExpenseDelete(result.rows[0].id, pool);
+      broadcastWorkspaceEvent('expense:deleted', {
+        id: result.rows[0].id,
+        actorId: req.user.id,
+        actorName: req.user.name,
+        timestamp: new Date().toISOString(),
+      });
+      res.json({ deleted: true, id: result.rows[0].id, sheetsSyncStatus: syncOutcome.status || 'synced' });
     } catch (error) {
       next(error);
     }
@@ -1004,7 +1298,15 @@ async function start() {
   const schema = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
   await pool.query(schema);
   const app = createApp(pool);
-  app.listen(PORT, '0.0.0.0', () => console.log(`PULSE Expense API running on port ${PORT}`));
+  const httpServer = http.createServer(app);
+  app.attachSocket(httpServer);
+
+  // Automatic background retry for queued Google Sheets operations
+  setInterval(() => {
+    processPendingSheetsQueue(pool).catch(() => {});
+  }, 60000).unref();
+
+  httpServer.listen(PORT, '0.0.0.0', () => console.log(`Expense Tracker API + Socket.IO running on port ${PORT}`));
 }
 
 if (require.main === module) {
